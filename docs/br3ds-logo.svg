@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 120" width="420" height="120">
+  <rect width="420" height="120" rx="10" fill="#111"/>
+  <g fill="none" stroke="#3a3a3a" stroke-width="2">
+    <line x1="20" y1="96" x2="400" y2="96"/>
+  </g>
+  <!-- two shells: one live (red), one blank (blue) -->
+  <g transform="translate(28 30)">
+    <rect x="0" y="0" width="16" height="44" rx="3" fill="#b3262b"/>
+    <rect x="0" y="36" width="16" height="12" rx="2" fill="#c9a24a"/>
+    <rect x="24" y="0" width="16" height="44" rx="3" fill="#2f5fa8"/>
+    <rect x="24" y="36" width="16" height="12" rx="2" fill="#c9a24a"/>
+  </g>
+  <text x="90" y="80" font-family="Courier New, monospace" font-size="62" font-weight="bold" fill="#e8e2d0" letter-spacing="4">BR3DS</text>
+  <text x="300" y="80" font-family="Courier New, monospace" font-size="14" fill="#8fd18f">NEW 3DS</text>
+</svg>

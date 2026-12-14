@@ -1,0 +1,5 @@
+until title 40
+wait 3
+shot base
+wait 1
+shot b2

@@ -1,0 +1,19 @@
+# Never track game files or anything derived from them
+Game Files/
+build/
+romfs/
+obj/
+*.3dsx
+*.cia
+*.elf
+*.smdh
+*.map
+*.bnr
+tools/.venv/
+__pycache__/
+local/
+
+# Screenshots comparing against the original stay local
+docs/evidence/
+# Planning prompt, local only
+BR3DS_OPUS_PLAN.md
