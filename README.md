@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/br3ds-logo.svg" alt="BR3DS" width="420">
+<img src="docs/br3ds-logo.png" alt="BR3DS" width="320">
 
 **Buckshot Roulette, rebuilt in C++ and running natively on a New 3DS.**
 

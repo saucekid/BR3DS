@@ -78,6 +78,7 @@ struct Settings {
     bool dealerView = false;    // option: on your turn the top screen looks up at the dealer, the item texts go below
     int stereoLights = 4;       // lights per draw with the 3D slider up (8 in mono)
     float sliderOverride = -1.f;
+    int devIsolate[2] = {-1, -1};   // dev (the README's monitor render): the top screen draws only these subtrees
     bool costDump = false;      // dev: write the costliest draws to sdmc:/br3ds/costs.txt once   // dev tests: the 3D slider as if set to this (-1: the real slider)
 };
 

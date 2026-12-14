@@ -110,6 +110,7 @@ public:
     int playerNameNode() const { return nPlayerName_; }
     int playerWinNode() const { return nPlayerWin_; }
     void devSigned() { signed_ = true; name_ = "dev"; skipIntro_ = true; }   // dev: skip the intro and the waiver
+    void devLogo() { name_ = "BR3DS"; setCounterOn(true); }   // dev: the counter on with BR3DS as the name (README render)
     int introStage() const { return introStage_; }   // 0 bathroom door, 1 backroom door
     void devGive(Item it, Side who = Side::Player) { rules_.devGiveItem(who, it); syncItemProps(); }   // dev: abandon the current sequence and start a batch
 

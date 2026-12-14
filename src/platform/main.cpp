@@ -145,6 +145,12 @@ int main(int argc, char** argv) {
     bool ok = table.load("romfs:/scenes/main.bsc", &err);
     game::Flow flow;
     bool devQuick = false;   // dev: SELECT on the title skips straight into the game
+    bool logoMode = false;   // dev: "give logo"
+    gfx::CameraView logoCam;
+    float logoDist = 6.5f;
+    int logoNode = -1;
+    bool logoBack = false;
+    float logoH = 0.75f, logoDy = 0.36f;   // the text's height (world units) and its offset up the screen   // the counter's UI parent: BR3DS is centred on it
     game::Mode startMode = game::Mode::Main;   // START or DOUBLE OR NOTHING
     bool flowOk = ok && flow.init(table, "romfs:");
     std::printf("load %s %.0f ms\n", ok ? (flowOk ? "ok" : "flow failed") : err.c_str(), (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC);
@@ -548,6 +554,50 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
                 bool dealer = g[0] == '@';   // "givedealer"
                 if (dealer) g.erase(0, 1);
                 if (g == "die") flow.devDie();
+                if (g == "logo") {   // dev: the health monitor alone, face on, BR3DS on its screen (the README's render)
+                    flow.devLogo();
+                    int body = table.find("health counter main1/main counter/health counter parent");
+                    int ui = table.find("tabletop parent/main tabletop/health counter/health counter ui parent");
+                    gfx::settings().devIsolate[0] = body;
+                    gfx::settings().devIsolate[1] = ui;
+                    logoNode = ui;
+                    // the screen's own names, bolts and lines off: only its dark glass stays under BR3DS
+                    for (const char* hide : {"health UI_dealer side", "health UI_player side", "health UI_dividing line",
+                                             "round indicator parent", "indicator_player win", "indicator_double or nothing"}) {
+                        int n = table.find(std::string("tabletop parent/main tabletop/health counter/health counter ui parent/") + hide);
+                        if (n >= 0) table.setVisible(n, false);
+                    }
+                    logoMode = body >= 0 && ui >= 0;
+                    // only BR3DS on the screen: DEALER and the defibrillator cables off
+                    for (const char* hide : {"tabletop parent/main tabletop/health counter/health counter ui parent/health UI_dealer side/text_dealer",
+                                             "health counter main1/main counter/health counter parent/defib wire dealer side_normal",
+                                             "health counter main1/main counter/health counter parent/defib wire player side_normal"}) {
+                        int n = table.find(hide);
+                        if (n >= 0) table.setVisible(n, false);
+                    }
+                    if (logoMode) {
+                        const Node& bn = table.node(body);
+                        Vec3 c = bn.world.origin();
+                        if (bn.mesh >= 0) { const Mesh& m = table.meshes()[bn.mesh]; c = bn.world.xform((m.aabbMin + m.aabbMax) * 0.5f); }
+                        const Mat34& uw = table.node(ui).world;
+                        Vec3 nrm = normalize(Vec3{uw.m[0][2], uw.m[1][2], uw.m[2][2]});
+                        if (logoBack) nrm = nrm * -1.f;   // the other face
+                        Vec3 up{0, 1, 0};
+                        Vec3 z = nrm, x = normalize(cross(up, z)), y = cross(z, x);
+                        Vec3 p = c + nrm * logoDist;
+                        Mat34 m = Mat34::identity();
+                        for (int r = 0; r < 3; r++) { m.m[r][0] = x[r]; m.m[r][1] = y[r]; m.m[r][2] = z[r]; m.m[r][3] = p[r]; }
+                        logoCam.world = m;
+                        logoCam.fovDeg = 30.f;
+                        logoCam.znear = 0.1f;
+                        logoCam.zfar = 100.f;
+                        at::log("logo at %.2f %.2f %.2f n %.2f %.2f %.2f", c.x, c.y, c.z, nrm.x, nrm.y, nrm.z);
+                    }
+                }
+                if (g.rfind("logodist ", 0) == 0) logoDist = std::strtof(g.c_str() + 9, nullptr);
+                if (g == "logoback") logoBack = true;
+                if (g.rfind("logoh ", 0) == 0) logoH = std::strtof(g.c_str() + 6, nullptr);
+                if (g.rfind("logody ", 0) == 0) logoDy = std::strtof(g.c_str() + 7, nullptr);
                 if (g == "ending") flow.devEnding();
                 if (g == "double") flow.devDouble();
                 if (g == "final") flow.devFinal();
@@ -662,6 +712,7 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
             }
         }
         gfx::setPostContrast(flow.muzzleContrast());
+        if (logoMode) cv = logoCam;
         gfx::drawTop(table, cv);
         gfx::setPostContrast(1.f);
         // dialogue typing: one character every 0.02 s (DialogueManager.incrementDelay)
@@ -787,6 +838,14 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
             std::snprintf(t.s, sizeof t.s, "%s", s);
             labels.push_back(t);
         };
+        if (logoMode && logoNode >= 0) {   // dev: BR3DS across the whole screen, in the counter's dot-matrix green
+            const Mat34& w = table.node(logoNode).world;
+            Vec3 o = w.origin();
+            Vec3 up = normalize(w.xform({0, 1, 0}) - o);
+            gfx::TopLabel t{o + up * logoDy, logoH, {0}, kDisplayMint, 1, 1};
+            std::snprintf(t.s, sizeof t.s, "BR3DS");
+            labels.push_back(t);
+        }
         if (flow.donScoreOn()) {
             char sc[16];
             std::snprintf(sc, sizeof sc, "%d", flow.donScore());
@@ -812,6 +871,7 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
         flow.endingTexts(endTexts);
         flow.pillTexts(endTexts);
         flow.itemTexts(endTexts, monitor.touchSlot());
+        if (logoMode) endTexts.clear();
         gfx::setTexts2D(&endTexts);
         gfx::overlay(flow.dialogue().c_str(), blackK, (int)(typedTime / 0.02f) + 1, flow.flash());
         char devLine[160] = "";

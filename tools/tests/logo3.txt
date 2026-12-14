@@ -1,0 +1,11 @@
+give set:antialias=1
+wait 1.5
+press select
+until play 40
+give logo
+wait 1.5
+shot top
+give logodist 15
+give logo
+wait 1.5
+shot full

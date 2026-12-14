@@ -1285,6 +1285,10 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
             int a = i;
             while (a >= 0 && a != g_isolate) a = scene.node(a).parent;
             if (a < 0) continue;
+        } else if (g_settings.devIsolate[0] >= 0) {
+            int a = i;
+            while (a >= 0 && a != g_settings.devIsolate[0] && a != g_settings.devIsolate[1]) a = scene.node(a).parent;
+            if (a < 0) continue;
         }
         if (!(n.layers & cam.cullMask)) continue;
         bool skinned = n.skin >= 0 && n.skeletonNode >= 0;
@@ -1316,7 +1320,7 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
             (alpha ? g_alpha : g_opaque).push_back(d);
         }
     }
-    if (g_props) {
+    if (g_props && g_settings.devIsolate[0] < 0) {
         for (const Prop& p : *g_props) {
             if (!p.visible || !p.scene) continue;
             SceneCache& pc = cacheFor(*p.scene);
