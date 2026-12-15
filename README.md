@@ -2,7 +2,7 @@
 
 <img src="docs/br3ds-logo.png" alt="BR3DS" width="320">
 
-**Buckshot Roulette, rebuilt in C++ and running natively on a New 3DS**
+**Buckshot Roulette, rebuilt in C++ and running natively on 3DS**
 
 ![Console](https://img.shields.io/badge/console-New%203DS%20%C2%B7%20XL%20%C2%B7%202DS%20XL-c2185b)
 ![3D](https://img.shields.io/badge/3D%20slider-supported-7b1fa2)
