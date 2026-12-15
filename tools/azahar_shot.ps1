@@ -13,7 +13,7 @@ param(
     [switch] $Keep,
     [string] $Keys,
     [string] $OutAfter,
-    [string] $Azahar = "$env:LOCALAPPDATA\Programs\azahar\azahar-windows-msvc-2127.1\azahar.exe"
+    [string] $Azahar = "$env:LOCALAPPDATA\Programs\azahar\azahar-windows-msvc-2127.1.1\azahar.exe"
 )
 Add-Type -AssemblyName System.Drawing
 Add-Type @"

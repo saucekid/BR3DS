@@ -72,16 +72,49 @@ bool Scene::load(const char* path, std::string* err) {
     FILE* f = std::fopen(path, "rb");
     if (!f) return fail("cannot open");
     std::fseek(f, 0, SEEK_END);
-    size_ = (size_t)std::ftell(f);
+    size_t fileSize = (size_t)std::ftell(f);
     std::fseek(f, 0, SEEK_SET);
-    data_ = (uint8_t*)std::malloc(size_);
+    Header h;
+    if (fileSize < sizeof(Header) || std::fread(&h, 1, sizeof h, f) != sizeof h) { std::fclose(f); return fail("short read"); }
+    if (std::memcmp(h.magic, "BRSC", 4) != 0) { std::fclose(f); return fail("bad magic"); }
+    if (h.version != kVersion) { std::fclose(f); return fail("version mismatch (re-run make assets)"); }
+    // The vertices and indices go straight to GPU memory: the heap keeps everything else. The packer writes them
+    // as the file's last blocks but the skin attributes; those come up to where the vertices began. (Another layout:
+    // the whole file is read and they are copied, as before.)
+    vsize_ = h.verts.count;
+    isize_ = h.indices.count;
+    vblob_ = (uint8_t*)gpuAlloc(vsize_ ? vsize_ : 16);
+    iblob_ = (uint8_t*)gpuAlloc(isize_ ? isize_ : 16);
+    if (!vblob_ || !iblob_) { std::fclose(f); return fail("out of GPU memory"); }
+    // (in that order, each after the last with at most alignment padding between, the skin attributes ending the file;
+    // every other block starts before the vertices)
+    bool split = h.indices.offset >= h.verts.offset + h.verts.count && h.indices.offset <= h.verts.offset + h.verts.count + 16 &&
+                 h.skinAttr.offset >= h.indices.offset + h.indices.count && h.skinAttr.offset <= h.indices.offset + h.indices.count + 16 &&
+                 (size_t)h.skinAttr.offset + h.skinAttr.count == fileSize;
+    for (const Section* o : {&h.strings, &h.nodes, &h.meshes, &h.surfaces, &h.materials, &h.players, &h.anims, &h.tracks, &h.skins, &h.pool})
+        if (o->offset >= h.verts.offset) split = false;
+    size_ = split ? (size_t)h.verts.offset + h.skinAttr.count : fileSize;
+    data_ = (uint8_t*)std::malloc(size_ ? size_ : 16);
     if (!data_) { std::fclose(f); return fail("out of memory"); }
-    size_t got = std::fread(data_, 1, size_, f);
+    std::fseek(f, 0, SEEK_SET);
+    bool okRead;
+    if (split) {
+        okRead = std::fread(data_, 1, h.verts.offset, f) == h.verts.offset &&
+                 std::fread(vblob_, 1, vsize_, f) == vsize_ &&
+                 std::fseek(f, h.indices.offset, SEEK_SET) == 0 && std::fread(iblob_, 1, isize_, f) == isize_ &&
+                 std::fseek(f, h.skinAttr.offset, SEEK_SET) == 0 &&
+                 std::fread(data_ + h.verts.offset, 1, h.skinAttr.count, f) == h.skinAttr.count;
+        ((Header*)data_)->skinAttr.offset = h.verts.offset;   // where they now are in data_
+    } else {
+        okRead = std::fread(data_, 1, size_, f) == size_;
+        if (okRead) {
+            std::memcpy(vblob_, data_ + h.verts.offset, vsize_);
+            std::memcpy(iblob_, data_ + h.indices.offset, isize_);
+        }
+    }
     std::fclose(f);
-    if (got != size_) return fail("short read");
+    if (!okRead) return fail("short read");
     hdr_ = (const Header*)data_;
-    if (std::memcmp(hdr_->magic, "BRSC", 4) != 0) return fail("bad magic");
-    if (hdr_->version != kVersion) return fail("version mismatch (re-run make assets)");
     name_ = path;
 
     strCount_ = hdr_->strings.count;
@@ -89,14 +122,6 @@ bool Scene::load(const char* path, std::string* err) {
     strBase_ = (const char*)(strOffs_ + strCount_);
     pool_ = (const uint32_t*)(data_ + hdr_->pool.offset);
 
-    // GPU-visible copies of vertex/index data
-    vsize_ = hdr_->verts.count;
-    isize_ = hdr_->indices.count;
-    vblob_ = (uint8_t*)gpuAlloc(vsize_ ? vsize_ : 16);
-    iblob_ = (uint8_t*)gpuAlloc(isize_ ? isize_ : 16);
-    if (!vblob_ || !iblob_) return fail("out of GPU memory");
-    std::memcpy(vblob_, data_ + hdr_->verts.offset, vsize_);
-    std::memcpy(iblob_, data_ + hdr_->indices.offset, isize_);
     const uint8_t* sattr = data_ + hdr_->skinAttr.offset;
 
     // materials
@@ -171,7 +196,8 @@ bool Scene::load(const char* path, std::string* err) {
     // nodes
     const NodeRec* nr = (const NodeRec*)(data_ + hdr_->nodes.offset);
     uint32_t nn = hdr_->nodes.count;
-    nodes_.reserve(nn + 4096);  // room for runtime instances without reallocation
+    // exactly the file's nodes: nothing adds any later (a reserve of 4096 more cost ~2 MB of heap per scene, 25 MB in all)
+    nodes_.reserve(nn);
     nodes_.resize(nn);
     for (uint32_t i = 0; i < nn; i++) {
         Node& n = nodes_[i];
@@ -415,6 +441,15 @@ void Scene::play(int p, const std::string& anim, float speed) {
     ap.started = true;
     ap.customSpeed = speed;
     ap.serial++;
+    // RESET (a pose, no motion) takes effect at once: the game often plays another animation right after it on the
+    // same player, which replaced it before the next update ever applied it (the dealer's cuffed hands stayed shown
+    // through RESET + "hide hands", and came back beside his free hands in the next round)
+    if (anim == "RESET") {
+        const Animation& a = anims_[ap.current];
+        uint32_t serial = ap.serial;
+        for (int t = 0; t < a.trackCount && ap.serial == serial; t++) applyTrack(ap, tracks_[a.firstTrack + t], -1e-4f, 0.f, true, false);
+        if (ap.serial == serial) ap.started = false;
+    }
 }
 
 void Scene::stop(int p) {

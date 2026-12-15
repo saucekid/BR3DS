@@ -16,7 +16,7 @@ struct Status {
     int plays = 0;       // play calls so far (the spike log takes the difference)   // a playing stream found with nothing queued (it went silent)
 };
 
-bool init();
+bool init(bool lowMemory = false);   // lowMemory: longer sounds kept at half the rate
 void exit();
 const Status& status();
 

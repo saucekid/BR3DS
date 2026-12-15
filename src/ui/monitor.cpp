@@ -71,7 +71,10 @@ void Monitor::frame(View& v, const Flow& flow, int side) {
     float halfV = (front - back) * 0.5f;
     float halfH = std::max(halfV * kAspect, lat * 1.18f);
     halfV = halfH / kAspect;
-    Vec3 centre = own + dir * ((back + front) * 0.5f);
+    // your side: one screen pixel further over the table (2 halfV span the screen's 240 rows), so the floor's
+    // last row past the table's near edge stays out of view
+    float mid = (back + front) * 0.5f + (side == 0 ? 2.f * halfV / 240.f : 0.f);
+    Vec3 centre = own + dir * mid;
     float fov = 38.f;
     float h = halfV / std::tan(deg2rad(fov) * 0.5f) * 1.15f;   // a little higher: the grids' borders clear the edges
     Vec3 pos = centre + up * h;
@@ -721,8 +724,6 @@ void Monitor::draw(const Flow& flow, float dt, const char* devLine) {
             // the gun is in your hands: the table dims a little and DEALER / YOU fade in where they lie on
             // it, in the original's Steelfish, the one you point at brightening (0.4 -> 1.0)
             float f = flow.decisionFade();
-            // SPLIT TABLE: the two words have no brackets
-            const bool split = gfx::settings().dealerView;
             C2D_DrawRectSolid(0, 0, 0.5f, 320, 240, rgba(0, 0, 0, (int)(90 * f)));
             for (int k = 0; k < 2; k++) {
                 const Label& L = label_[k];
@@ -737,17 +738,14 @@ void Monitor::draw(const Flow& flow, float dt, const char* devLine) {
                 C2D_TextOptimize(&t);
                 float tw, th;
                 C2D_TextGetDimensions(&t, scale, scale, &tw, &th);
-                // the word and its brackets stay on the screen: no wider than 150 px, slid in from the edges
+                // the word stays on the screen: no wider than 150 px, slid in from the edges
                 if (tw > 130.f) { scale *= 130.f / tw; th *= 130.f / tw; tw = 130.f; }
-                const float m = 4.f;   // margin, also the brackets' pulse
+                const float m = 4.f;   // margin from the screen edge
                 Rect r{L.x - tw * 0.5f - 10, L.y - L.px * 0.62f - 4, tw + 20, th + 8};
                 float dx = std::clamp(r.x, m, 320.f - m - r.w) - r.x, dy = std::clamp(r.y, m, 240.f - m - r.h) - r.y;
                 r.x += dx;
                 r.y += dy;
                 C2D_DrawText(&t, C2D_WithColor | C2D_AlignCenter, L.x + dx, L.y - L.px * 0.62f + dy, 0.6f, scale, scale, col);
-                // brackets around the word: bright on the one pointed at
-                bool sel = flow.shootCursor() == k;
-                if (!split) drawFrame(r, withAlpha(kMint, (sel ? 0.9f : 0.25f) * f), sel ? t_ : 0.f);
             }
             break;
         }
@@ -1047,19 +1045,6 @@ void Monitor::drawOptImage(int i, float x, float y, float w, float h, float alph
     C2D_DrawImageAt(img, x, y, 0.3f, &tint, w / img.subtex->width, h / img.subtex->height);
 }
 
-// Graphics presets (the two monitors, standing in for the original's windowed / fullscreen choice):
-// PERFORMANCE: no supersampling, hard shadows. QUALITY: 2x supersampling, soft shadows.
-static int presetOf(const gfx::Settings& g) {
-    int sh = !g.shadows ? 0 : g.shadowSoftness > 0.f ? 2 : 1;
-    if (!g.antialias && sh == 1) return 0;
-    if (g.antialias && sh == 2) return 1;
-    return -1;
-}
-static void applyPreset(gfx::Settings& g, int p) {
-    g.antialias = p == 1;
-    g.shadows = true;
-    g.shadowSoftness = p == 1 ? 1.f : 0.f;
-}
 
 Monitor::HeavenAction Monitor::heaven(HeavenMenu& m, u32 down, float dt, const char* devLine) {
     t_ += dt;
@@ -1145,13 +1130,14 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
     TitleAction act = TitleAction::None;
     // the buttons of each screen (the original's labels; GRAPHICS is ours)
     static const char* kMain[] = {"START", "OPTIONS", "CREDITS", "EXIT"};
-    static const char* kSub[] = {"AUDIO/VIDEO", "GRAPHICS", "RETURN"};
+    static const char* kSub[] = {"AUDIO/VIDEO", "GRAPHICS", "RESET PROGRESS", "RETURN"};
     static const char* kCred[] = {"RETURN"};
     static const char* kGfx[] = {"ANTI-ALIASING", "SHADOWS", "3D DEPTH", "SPLIT TABLE", "RETURN"};
-    const int counts[5] = {4, 3, 1, 5, 5};
+    const int counts[5] = {4, 4, 1, 3, 5};
     int n = counts[m.screen];
     // the audio / video page (menu.tscn options_audio video, fitted to 320 x 240): the deck at the top with its
-    // + and - keys, the two monitors below it, RETURN at the foot
+    // + and - keys, RETURN below it (the original's two monitors, our graphics presets, are gone: GRAPHICS has
+    // each setting)
     const float dk = 256.f / 393.f, dx = 32.f, dy = 4.f;   // the deck image's scale and place
     auto rectOf = [&](int i) -> Rect {
         switch (m.screen) {
@@ -1159,9 +1145,7 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
         case 3:
             if (i == 0) return {dx + 322 * dk, dy + 47 * dk, 60 * dk, 40 * dk};    // +
             if (i == 1) return {dx + 322 * dk, dy + 95 * dk, 60 * dk, 38 * dk};    // -
-            if (i == 2) return {52.f, 131.f, 76.f, 69.f};                           // PERFORMANCE
-            if (i == 3) return {192.f, 131.f, 76.f, 69.f};                          // QUALITY
-            return {120.f, 220.f, 80.f, 18.f};
+            return {120.f, 150.f, 80.f, 18.f};
         case 4: return i < 4 ? Rect{20.f, 28.f + i * 36.f, 280.f, 32.f} : Rect{110.f, 200.f, 100.f, 30.f};
         default: return menuRect(i, n);
         }
@@ -1195,13 +1179,16 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
         case 1:
             if (i == 0) { m.screen = 3; m.cursor = 0; }
             else if (i == 1) { m.screen = 4; m.cursor = 0; }
-            else { m.screen = 0; m.cursor = 1; }
+            else if (i == 2) {
+                // RESET PROGRESS: a second press confirms
+                if (resetArmed_) { resetArmed_ = false; resetDone_ = 2.f; act = TitleAction::ResetProgress; }
+                else resetArmed_ = true;
+            } else { m.screen = 0; m.cursor = 1; }
             break;
         case 3:
             // OptionsManager.Adjust: 5% a press, clamped
             if (i == 0) { m.volume = std::min(1.f, m.volume + 0.05f); act = TitleAction::Volume; }
             else if (i == 1) { m.volume = std::max(0.f, m.volume - 0.05f); act = TitleAction::Volume; }
-            else if (i == 2 || i == 3) { applyPreset(gs, i - 2); act = TitleAction::Settings; }
             else { m.screen = 1; m.cursor = 0; }
             break;
         case 4:
@@ -1227,7 +1214,6 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
         if (m.screen == 3 && (down & (KEY_DLEFT | KEY_DRIGHT))) {
             // left / right: between the monitors, or the volume down / up
             if (m.cursor <= 1) press((down & KEY_DRIGHT) ? 0 : 1);
-            else if (m.cursor <= 3) { m.cursor = (down & KEY_DRIGHT) ? 3 : 2; act = TitleAction::Move; }
         } else if (m.screen == 4 && (down & (KEY_DLEFT | KEY_DRIGHT)) && m.cursor < 4) {
             stepGfx(m.cursor, (down & KEY_DRIGHT) ? 1 : -1);
         }
@@ -1244,6 +1230,8 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
         }
     }
     n = counts[m.screen];
+    if (m.screen != 1 || m.cursor != 2) resetArmed_ = false;   // moving off RESET PROGRESS cancels it
+    if (resetDone_ > 0.f) resetDone_ -= dt;
 
     (void)bgCam;
     bool bgOk = bg && titleBg_ && bgBlack < 0.999f;
@@ -1286,17 +1274,9 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
             char v[16];
             std::snprintf(v, sizeof v, "%d%%", (int)std::lround(m.volume * 100));
             drawText(dot_, v, dx + 184 * dk, dy + 98 * dk, 0.62f, withAlpha(rgba(198, 223, 97), f), 1);
-            int preset = presetOf(gs);
-            static const char* kMon[2] = {"PERFORMANCE", "QUALITY"};
-            for (int k = 0; k < 2; k++) {
-                Rect r = rectOf(2 + k);
-                bool sel = preset == k;
-                drawOptImage(1 + k, r.x, r.y, r.w, r.h, f * (sel ? 1.f : 0.5f));
-                drawText(receipt_, kMon[k], r.x + r.w * 0.5f, r.y + r.h + 1, 0.5f, withAlpha(white, f * (sel ? 1.f : 0.55f)), 1);
-            }
-            Rect rr = rectOf(4);
-            drawText(receipt_, "RETURN", rr.x + rr.w * 0.5f, rr.y, 0.7f, withAlpha(white, f * (m.cursor == 4 ? 1.f : 0.55f)), 1);
-            if (m.enabled) bracket(rectOf(m.cursor), m.cursor >= 2 && m.cursor <= 3 ? 4 : 3);
+            Rect rr = rectOf(2);
+            drawText(receipt_, "RETURN", rr.x + rr.w * 0.5f, rr.y, 0.7f, withAlpha(white, f * (m.cursor == 2 ? 1.f : 0.55f)), 1);
+            if (m.enabled) bracket(rectOf(m.cursor), 3);
         } else if (m.screen == 4) {
             drawText(receipt_, "GRAPHICS", 160, 6, 0.8f, withAlpha(white, f), 1);
             const char* vals[4];
@@ -1331,7 +1311,9 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
             for (int i = 0; i < n; i++) {
                 Rect r = rectOf(i);
                 bool on = m.enabled && m.cursor == i;
-                drawText(receipt_, items[i], r.x + r.w * 0.5f, r.y + (std::strlen(items[i]) > 12 ? 7 : 4), std::strlen(items[i]) > 12 ? 0.72f : 0.95f, withAlpha(white, f * (on ? 1.f : 0.55f)), 1);
+                const char* label = items[i];
+                if (m.screen == 1 && i == 2) label = resetArmed_ ? "ARE YOU SURE?" : resetDone_ > 0.f ? "PROGRESS RESET" : label;
+                drawText(receipt_, label, r.x + r.w * 0.5f, r.y + (std::strlen(label) > 12 ? 7 : 4), std::strlen(label) > 12 ? 0.72f : 0.95f, withAlpha(white, f * (on ? 1.f : 0.55f)), 1);
                 if (on) drawFrame({r.x + 30, r.y - 2, r.w - 60, r.h + 2}, withAlpha(white, f * 0.9f), t_);
             }
         }

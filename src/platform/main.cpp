@@ -25,8 +25,9 @@ extern "C" {
 // The regular heap is fixed and the linear heap takes the rest (libctru fills in a size left 0). The other way round
 // (a fixed 76 MB linear heap) panicked in libctru's startup, before main, whenever the console started the game in a
 // smaller memory mode (the first launch after installing): the memory check in main never got to say so.
-// The game uses ~43 MB of regular heap (scene files, the C++ data); in the 124 MB mode the linear heap gets ~76 MB.
-u32 __ctru_heap_size = 47 * 1024 * 1024;
+// The game uses ~4 MB of regular heap in play (the scenes' records and the C++ data; their vertices go straight to
+// the linear heap): 10 MB leaves room. The linear heap gets the rest: ~114 MB in the 124 MB mode, ~54 MB in 64 MB.
+u32 __ctru_heap_size = 10 * 1024 * 1024;
 }
 
 namespace {
@@ -45,6 +46,8 @@ void atAfterFrame() {
 
 #if BR3DS_DEV
 // "give set:debugLight=1" in a test script: a renderer setting (at the title and at the table)
+static bool g_devHud = true;   // dev: the stats line on the bottom screen (set:hud=0 hides it, for screenshots)
+
 static void devSetting(const std::string& g) {
     // double or nothing unlocked or not (the pills' save file): also given before the title
     if (g == "unlock") { mkdir("sdmc:/br3ds", 0777); if (FILE* f = std::fopen("sdmc:/br3ds/pills.dat", "wb")) std::fclose(f); }
@@ -70,6 +73,14 @@ static void devSetting(const std::string& g) {
     else if (k == "costDump") gs.costDump = true;
     else if (k == "dealerView") gs.dealerView = v != 0;
     else if (k == "antialias") gs.antialias = v != 0;
+    else if (k == "shellLight") gs.shellLight = (int)v;
+    else if (k == "shellSpec") gs.shellSpec = v;
+    else if (k.size() == 5 && (k.compare(0, 4, "live") == 0 || k.compare(0, 4, "blnk") == 0) && k[4] >= '0' && k[4] <= '2')
+        (k[0] == 'l' ? gs.shellLive : gs.shellBlank)[k[4] - '0'] = v;
+    else if (k == "capGain") gs.shellCapGain = v;
+    else if (k == "casing") gs.shellCasingShrink = v;
+    else if (k == "hud") g_devHud = v != 0;
+    else if (k == "cpuFacing") gs.cpuLitFacing = v;
 }
 #endif
 
@@ -77,16 +88,45 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
     osSetSpeedupEnable(true);
-    // the game needs the New 3DS's extended application memory (the RSF's SystemModeExt 124MB, or the 96 MB a 3dsx gets). Started straight
-    // from an installer the console can still be in the smaller mode, and the loads below then fail: say so
-    // instead of crashing.
-    // (the game runs in 96 MB, as a 3dsx gets; the old 3DS-sized 64 MB is not enough)
-    if (osGetMemRegionSize(MEMREGION_APPLICATION) < 90u * 1024 * 1024) {
+    // Memory: the New 3DS's extended application memory (the RSF's SystemModeExt 124MB, or the 96 MB a 3dsx gets)
+    // holds everything. Anything less (an Old 3DS's 64 MB, or a New 3DS started in its small mode) runs in low
+    // memory: the textures load a size down (gfx::loadTextures) and the frame rate is held to 30.
+    // The installed title asks for the extended mode in its exheader, but a New 3DS only applies it when the system
+    // itself launches the title (FBI's "launch" after installing does not). There it relaunches once through the
+    // system, which brings it back with the extended memory; a flag on the SD card stops a loop when even that gets
+    // the small mode. (An Old 3DS has no larger mode to get, and a 3dsx cannot be relaunched this way.)
+    bool isNew = false;
+    APT_CheckNew3DS(&isNew);
+    const char* kRelaunchFlag = "sdmc:/br3ds/relaunch.flag";
+    if (isNew && osGetMemRegionSize(MEMREGION_APPLICATION) < 90u * 1024 * 1024 && !envIsHomebrew()) {
+        FILE* f = std::fopen(kRelaunchFlag, "rb");
+        if (!f) {
+            mkdir("sdmc:/br3ds", 0777);
+            if (FILE* w = std::fopen(kRelaunchFlag, "wb")) { std::fputs("1\n", w); std::fclose(w); }
+            aptSetChainloaderToSelf();
+            return 0;
+        }
+        std::fclose(f);
+    }
+    std::remove(kRelaunchFlag);   // started (or gave up): the next small-mode start may relaunch again
+    bool lowMemory = osGetMemRegionSize(MEMREGION_APPLICATION) < 90u * 1024 * 1024;
+#if BR3DS_DEV
+    // dev: sdmc:/br3ds/o3ds64 makes this run in an Old 3DS's 64 MB: the linear heap's surplus is held unused
+    if (FILE* f = std::fopen("sdmc:/br3ds/o3ds64", "rb")) {
+        std::fclose(f);
+        u32 app = osGetMemRegionSize(MEMREGION_APPLICATION);
+        if (app > 64u * 1024 * 1024) linearAlloc(app - 64u * 1024 * 1024);   // never freed
+        lowMemory = true;
+    }
+    bool devTexDrop = false;   // dev: sdmc:/br3ds/texdrop loads the textures a size down with the memory as it is
+    if (FILE* f = std::fopen("sdmc:/br3ds/texdrop", "rb")) { std::fclose(f); devTexDrop = true; }
+#endif
+    if (osGetMemRegionSize(MEMREGION_APPLICATION) < 56u * 1024 * 1024) {
         gfxInitDefault();
         consoleInit(GFX_TOP, nullptr);
         std::printf("\n\n  Not enough memory to start.\n\n"
                     "  Please close this and launch the game\n"
-                    "  from the HOME Menu (New 3DS / 2DS only).\n\n"
+                    "  from the HOME Menu.\n\n"
                     "  (application memory: %lu MB)\n\n"
                     "  Press START to exit.\n", (unsigned long)(osGetMemRegionSize(MEMREGION_APPLICATION) >> 20));
         while (aptMainLoop()) {
@@ -104,6 +144,8 @@ int main(int argc, char** argv) {
 #endif
     romfsInit();
     if (!gfx::init()) return 1;
+    // an Old 3DS's CPU can't hold 60: a steady 30 reads better than an uneven 40
+    if (!isNew) C3D_FrameRate(30.f);
     gfx::loadGpuCosts();
     // OptionsManager.LoadSettings: the options as last saved (volume, graphics)
     float savedVolume = 1.f;
@@ -139,20 +181,34 @@ int main(int argc, char** argv) {
 
     std::printf("BR3DS: loading...\n");
     u64 t0 = svcGetSystemTick();
-    gfx::loadTextures("romfs:/tex");
+#if BR3DS_DEV
+    auto memStep = [](const char* what) {   // the regular and linear heaps after each load step
+        struct mallinfo mi = mallinfo();
+        at::log("mem %s heap %luK linear-free %luK", what, (unsigned long)(mi.uordblks / 1024), (unsigned long)(linearSpaceFree() / 1024));
+    };
+    memStep("start");
+#endif
+    #if BR3DS_DEV
+    gfx::loadTextures("romfs:/tex", lowMemory || devTexDrop);
+#else
+    gfx::loadTextures("romfs:/tex", lowMemory);
+#endif
+#if BR3DS_DEV
+    memStep("textures");
+#endif
     Scene table;
     std::string err;
     bool ok = table.load("romfs:/scenes/main.bsc", &err);
     game::Flow flow;
     bool devQuick = false;   // dev: SELECT on the title skips straight into the game
-    bool logoMode = false;   // dev: "give logo"
-    gfx::CameraView logoCam;
-    float logoDist = 6.5f;
-    int logoNode = -1;
-    bool logoBack = false;
-    float logoH = 0.75f, logoDy = 0.36f;   // the text's height (world units) and its offset up the screen   // the counter's UI parent: BR3DS is centred on it
     game::Mode startMode = game::Mode::Main;   // START or DOUBLE OR NOTHING
+#if BR3DS_DEV
+    memStep("main.bsc");
+#endif
     bool flowOk = ok && flow.init(table, "romfs:");
+#if BR3DS_DEV
+    memStep("flow");
+#endif
     std::printf("load %s %.0f ms\n", ok ? (flowOk ? "ok" : "flow failed") : err.c_str(), (svcGetSystemTick() - t0) / (double)CPU_TICKS_PER_MSEC);
     if (!flowOk) {
         while (aptMainLoop()) {
@@ -164,7 +220,10 @@ int main(int argc, char** argv) {
         romfsExit();
         return 0;
     }
-    audio::init();
+    audio::init(lowMemory);
+#if BR3DS_DEV
+    memStep("audio");
+#endif
     // A speaker node plays one sound at a time, as a Godot AudioStreamPlayer does: play() restarts it. Speakers
     // with max_polyphony > 1 (most effect speakers) let the earlier sound ring on under the new one.
     std::vector<int> nodeVoice(table.nodeCount(), 0);
@@ -338,6 +397,14 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
             if (a == ui::Monitor::TitleAction::Press || a == ui::Monitor::TitleAction::Volume) menuSfx("speaker_press", 1.f);
             if (a == ui::Monitor::TitleAction::Settings) menuSfx("speaker_press", 1.f);
             if (a == ui::Monitor::TitleAction::Volume) audio::setMaster(tm.volume);
+            if (a == ui::Monitor::TitleAction::ResetProgress) {
+                // OPTIONS > RESET PROGRESS: double or nothing locked again, the one-time scare back, the bathroom
+                // CRT's lifetime stats cleared. Settings are kept.
+                std::remove("sdmc:/br3ds/pills.dat");
+                std::remove("sdmc:/br3ds/god.dat");
+                std::remove("sdmc:/br3ds/playerstats.dat");
+                menuSfx("speaker_press", 1.f);
+            }
             if (a == ui::Monitor::TitleAction::Volume || a == ui::Monitor::TitleAction::Settings) {
                 savedVolume = tm.volume;
                 saveSettings();
@@ -496,6 +563,7 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
         }
     };
 
+    flow.newRun();   // from the title: a fresh save, as MenuManager.Start's ClearSave
     if (devQuick) flow.devSigned();
     flow.begin(startMode, (uint32_t)osGetTime());
     float intoGame = 1.f;   // the view blocker fading out of black into the game (1.2 s)
@@ -523,6 +591,8 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
 #endif
     int frame = 0;
     u64 last = svcGetSystemTick();
+    float exitAllowT = 0.f, exitHoldT = 0.f, exitLabelT = -1.f;   // hold START to exit (ExitManager)
+    bool toMenu = false;
     while (aptMainLoop()) {
         at::scan();
         u32 down = at::down();
@@ -554,50 +624,14 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
                 bool dealer = g[0] == '@';   // "givedealer"
                 if (dealer) g.erase(0, 1);
                 if (g == "die") flow.devDie();
-                if (g == "logo") {   // dev: the health monitor alone, face on, BR3DS on its screen (the README's render)
-                    flow.devLogo();
-                    int body = table.find("health counter main1/main counter/health counter parent");
-                    int ui = table.find("tabletop parent/main tabletop/health counter/health counter ui parent");
-                    gfx::settings().devIsolate[0] = body;
-                    gfx::settings().devIsolate[1] = ui;
-                    logoNode = ui;
-                    // the screen's own names, bolts and lines off: only its dark glass stays under BR3DS
-                    for (const char* hide : {"health UI_dealer side", "health UI_player side", "health UI_dividing line",
-                                             "round indicator parent", "indicator_player win", "indicator_double or nothing"}) {
-                        int n = table.find(std::string("tabletop parent/main tabletop/health counter/health counter ui parent/") + hide);
-                        if (n >= 0) table.setVisible(n, false);
-                    }
-                    logoMode = body >= 0 && ui >= 0;
-                    // only BR3DS on the screen: DEALER and the defibrillator cables off
-                    for (const char* hide : {"tabletop parent/main tabletop/health counter/health counter ui parent/health UI_dealer side/text_dealer",
-                                             "health counter main1/main counter/health counter parent/defib wire dealer side_normal",
-                                             "health counter main1/main counter/health counter parent/defib wire player side_normal"}) {
-                        int n = table.find(hide);
-                        if (n >= 0) table.setVisible(n, false);
-                    }
-                    if (logoMode) {
-                        const Node& bn = table.node(body);
-                        Vec3 c = bn.world.origin();
-                        if (bn.mesh >= 0) { const Mesh& m = table.meshes()[bn.mesh]; c = bn.world.xform((m.aabbMin + m.aabbMax) * 0.5f); }
-                        const Mat34& uw = table.node(ui).world;
-                        Vec3 nrm = normalize(Vec3{uw.m[0][2], uw.m[1][2], uw.m[2][2]});
-                        if (logoBack) nrm = nrm * -1.f;   // the other face
-                        Vec3 up{0, 1, 0};
-                        Vec3 z = nrm, x = normalize(cross(up, z)), y = cross(z, x);
-                        Vec3 p = c + nrm * logoDist;
-                        Mat34 m = Mat34::identity();
-                        for (int r = 0; r < 3; r++) { m.m[r][0] = x[r]; m.m[r][1] = y[r]; m.m[r][2] = z[r]; m.m[r][3] = p[r]; }
-                        logoCam.world = m;
-                        logoCam.fovDeg = 30.f;
-                        logoCam.znear = 0.1f;
-                        logoCam.zfar = 100.f;
-                        at::log("logo at %.2f %.2f %.2f n %.2f %.2f %.2f", c.x, c.y, c.z, nrm.x, nrm.y, nrm.z);
-                    }
-                }
-                if (g.rfind("logodist ", 0) == 0) logoDist = std::strtof(g.c_str() + 9, nullptr);
-                if (g == "logoback") logoBack = true;
-                if (g.rfind("logoh ", 0) == 0) logoH = std::strtof(g.c_str() + 6, nullptr);
-                if (g.rfind("logody ", 0) == 0) logoDy = std::strtof(g.c_str() + 7, nullptr);
+                if (g == "lastshell") flow.devLastShell();
+                if (g == "cuffend") flow.devCuffEnd();
+                if (g == "cuffme") flow.devCuffMe();
+                if (g == "dealerlast") flow.devDealerLast();
+                if (g.rfind("use:", 0) == 0)
+                    for (int k = 1; k < game::kItemCount; k++)
+                        if (g.substr(4) == game::itemName((game::Item)k)) flow.devUse((game::Item)k);
+                if (g == "liveshell") flow.devLiveShell();
                 if (g == "ending") flow.devEnding();
                 if (g == "double") flow.devDouble();
                 if (g == "final") flow.devFinal();
@@ -646,6 +680,16 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
         float dt = (float)((now - last) / (double)SYSCLOCK_ARM11);
         last = now;
         if (dt > 0.1f) dt = 0.1f;
+        // ExitManager (UserExit.gd): pressing the exit button shows HOLD '...' TO EXIT, fading out over 2.5 s;
+        // held for 2 s it goes back to the menu. Allowed 0.5 s after the game starts. START is the button.
+        exitAllowT += dt;
+        if (exitAllowT > 0.5f) {
+            if ((down & KEY_START) && !(held & KEY_SELECT)) exitLabelT = 0.f;
+            if (held & KEY_START) exitHoldT += dt;
+        }
+        if (!(held & KEY_START)) exitHoldT = 0.f;
+        if (exitLabelT >= 0.f) exitLabelT += dt;
+        if (exitHoldT > 2.f) toMenu = true;
         {
             using game::Prompt;
             Prompt p = flow.prompt();
@@ -712,7 +756,6 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
             }
         }
         gfx::setPostContrast(flow.muzzleContrast());
-        if (logoMode) cv = logoCam;
         gfx::drawTop(table, cv);
         gfx::setPostContrast(1.f);
         // dialogue typing: one character every 0.02 s (DialogueManager.incrementDelay)
@@ -838,14 +881,6 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
             std::snprintf(t.s, sizeof t.s, "%s", s);
             labels.push_back(t);
         };
-        if (logoMode && logoNode >= 0) {   // dev: BR3DS across the whole screen, in the counter's dot-matrix green
-            const Mat34& w = table.node(logoNode).world;
-            Vec3 o = w.origin();
-            Vec3 up = normalize(w.xform({0, 1, 0}) - o);
-            gfx::TopLabel t{o + up * logoDy, logoH, {0}, kDisplayMint, 1, 1};
-            std::snprintf(t.s, sizeof t.s, "BR3DS");
-            labels.push_back(t);
-        }
         if (flow.donScoreOn()) {
             char sc[16];
             std::snprintf(sc, sizeof sc, "%d", flow.donScore());
@@ -863,6 +898,7 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
         gfx::setTopLabels(&labels);
         // out of black: the start of the game and every blackout (a death, the revival) ease back into view
         intoGame = flow.blackout() ? 1.f : std::max(0.f, intoGame - dt / 1.2f);
+        if (flow.takeSnapIn()) intoGame = 0.f;
         float blackK = intoGame * intoGame * (3.f - 2.f * intoGame);
         if (flow.endingBlack() >= 0.f) blackK = std::max(blackK, flow.endingBlack());
         blackK = std::max(blackK, flow.ppBlack());
@@ -871,9 +907,28 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
         flow.endingTexts(endTexts);
         flow.pillTexts(endTexts);
         flow.itemTexts(endTexts, monitor.touchSlot());
-        if (logoMode) endTexts.clear();
+        if (exitLabelT >= 0.f && exitLabelT < 2.5f) {
+            // Camera/dialogue UI/hold to exit label: fake receipt 23 px at (21, 17), scaled 0.73, its shadow
+            // (-2, 3); drawn 1.5x like the item descriptions, for the small screen
+            gfx::Text2D t;
+            std::string line = flow.text()("HOLD TO EXIT");
+            size_t at_ = line.find("%s");
+            if (at_ != std::string::npos) line.replace(at_, 2, "START");
+            std::snprintf(t.s, sizeof t.s, "%s", line.c_str());
+            const float k = 0.728926f * 1.5f;
+            t.x = 21.f;
+            t.y = 17.f;
+            t.px = 23.f * k;
+            t.font = 0;
+            t.shadow = true;
+            t.shadowX = -2.f * k;
+            t.shadowY = 3.f * k;
+            int a = (int)std::lround(255.f * (1.f - exitLabelT / 2.5f));
+            t.color = ((u32)a << 24) | 0xFFFFFFu;
+            endTexts.push_back(t);
+        }
         gfx::setTexts2D(&endTexts);
-        gfx::overlay(flow.dialogue().c_str(), blackK, (int)(typedTime / 0.02f) + 1, flow.flash());
+        gfx::overlay(flow.dialogue().c_str(), blackK, (int)(typedTime / 0.02f) + 1, 0.f);
         char devLine[160] = "";
 #if BR3DS_DEV
         {
@@ -951,10 +1006,20 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
             }
         }
 #endif
+#if BR3DS_DEV
+        monitor.draw(flow, dt, g_devHud ? devLine : "");
+#else
         monitor.draw(flow, dt, devLine);
+#endif
         gfx::frameEnd();
         atAfterFrame();
         frame++;
+        if (toMenu) {   // ExitManager.ExitGame: back to the menu
+            if (musicHandle) { audio::stop(musicHandle); musicHandle = 0; musicSound = -1; }
+            audio::stopAll();
+            gfx::setTexts2D(nullptr);
+            goto title;
+        }
         if (flow.endingDone()) {
             if (musicHandle) { audio::stop(musicHandle); musicHandle = 0; musicSound = -1; }
             audio::stopAll();

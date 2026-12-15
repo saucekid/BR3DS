@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <sys/stat.h>
 #include <3ds.h>
 
@@ -216,6 +217,7 @@ bool Flow::init(Scene& table, const char* romfsDir) {
     nMuzzleModel_ = table.find("tabletop parent/shotgun main parent/shotgun parent new/muzzle flash test1/Cylinder");
     nMuzzleLight_ = table.find("tabletop parent/shotgun main parent/light_muzzle flash");
     nSmoke_ = table.find("tabletop parent/shotgun main parent/particle_smoke muzzle");
+    nSmokeChamber_ = table.find("tabletop parent/shotgun main parent/particle_smoke chamber");
     {
         const std::string ui = "tabletop parent/main tabletop/health counter/health counter ui parent/";
         nDonScore_ = table.find(ui + "indicator_endless score");
@@ -307,7 +309,7 @@ bool Flow::init(Scene& table, const char* romfsDir) {
     if (nSmoke_ >= 0) gfx::setPuffMesh(table.node(nSmoke_).pMesh);
     emitters_.clear();
     for (int i = 0; i < table.nodeCount(); i++)
-        if (i != nSmoke_ && table.node(i).pAmount > 0.f) {
+        if (i != nSmoke_ && i != nSmokeChamber_ && table.node(i).pAmount > 0.f) {
             // mat_smoke is lit (per-pixel): the zippo's flame light turns its wisp into the flame, the ember light
             // tints the exhale. The light that belongs to the emitter: a child, else a sibling.
             Emitter e{i};
@@ -413,6 +415,10 @@ bool Flow::init(Scene& table, const char* romfsDir) {
 
     // the shells the shots tint and fade, each on its own materials (before anything holds a material pointer)
     for (int n : {nEjectMesh_[0], nEjectMesh_[1], nExamine_}) ownMaterials(table, n);
+    // ...and drawn as the tray's shells are (lit per vertex, no shadow, the same colours): they and what hangs under them
+    for (int i = 0; i < table.nodeCount(); i++)
+        for (int a = i; a >= 0; a = table.node(a).parent)
+            if (a == nEjectMesh_[0] || a == nEjectMesh_[1] || a == nExamine_) { table.node(i).shellLit = true; break; }
 
     // prop scenes: shells (one tinted live, one blank) and one scene per item type
     for (int k = 0; k < 2; k++) {
@@ -448,7 +454,32 @@ bool Flow::init(Scene& table, const char* romfsDir) {
 // ---------------------------------------------------------------------------------------- helpers
 void Flow::camGo(const char* socket) {
     if (introCam_) releaseIntroCam();   // lerp on from wherever the intro animation left the camera
-    if (const CamSocket* s = layout_.socket(socket)) cam_.go(*s);
+    const CamSocket* s = layout_.socket(socket);
+    if (!s) return;
+    if (std::strcmp(socket, "briefcase") == 0) {
+        // the item box's view sits a little further over the table than the original's socket, so the table's near
+        // edge and the floor past it stay out of view (as the box sinks and slides off toward that edge); the item
+        // in hand moves with it (inHand)
+        CamSocket b = *s;
+        b.pos = b.pos + boxCamShift();
+        cam_.go(b);
+        return;
+    }
+    cam_.go(*s);
+}
+
+Vec3 Flow::boxCamShift() const {
+    const CamSocket* s = layout_.socket("briefcase");
+    if (!s) return {};
+    float yaw = deg2rad(s->rotDeg.y);
+    return Vec3{-std::sin(yaw), 0.f, -std::cos(yaw)} * 0.9f;   // Godot's -Z turned by the yaw, level
+}
+
+// where an item is held while the box is open: the original's place, moved with the box camera (in the item parent)
+Vec3 Flow::inHand(const ItemPlace& ip) const {
+    Mat34 inv = inverse(itemParentWorld());
+    Vec3 d = inv.xform(boxCamShift()) - inv.xform(Vec3{});
+    return ip.inHandPos + d;
 }
 
 void Flow::play(int player, const char* anim) {
@@ -905,20 +936,33 @@ void Flow::fireLive() {
         table_->setVisible(nMuzzleModel_, true);
     }
     if (nMuzzleLight_ >= 0) table_->node(nMuzzleLight_).lightEnergy = 199.24f;
-    if (nSmoke_ < 0) return;
-    const Mat34& w = table_->node(nSmoke_).world;
+    burstSmoke(nSmoke_, 0);
+}
+
+// SmokeController.SpawnSmoke: GPUParticles3D.restart() on a one-shot, fully explosive emitter: its last burst is
+// gone and all of its particles leave at once from the node, along its +X within 45 degrees, at the process
+// material's speed (scaled with the node, 0.408), under its gravity (world space, no damping or turbulence),
+// for its whole lifetime (10 s). They grow by the scale curve (0.032 -> 1 over the first 32.6 %, then flat) and
+// keep one alpha to the end.
+void Flow::burstSmoke(int node, int burst) {
+    if (node < 0) return;
+    smoke_.erase(std::remove_if(smoke_.begin(), smoke_.end(), [burst](const SmokeP& p) { return p.burst == burst; }), smoke_.end());
+    const Node& n = table_->node(node);
+    const Mat34& w = n.world;
     Vec3 o = w.origin();
-    Vec3 dir = w.basis({1, 0, 0});            // the particle node's +X, with its scale (0.408)
     float sc = length(w.basis({0, 1, 0}));
-    for (int i = 0; i < 82; i++) {
-        // 45 degree spread around +X
-        Vec3 j{blinkRand(-0.7f, 0.7f), blinkRand(-0.7f, 0.7f), blinkRand(-0.7f, 0.7f)};
-        Vec3 d = normalize(normalize(dir) + j);
+    Vec3 dir = normalize(w.basis(n.pDir));
+    float spread = std::tan(deg2rad(std::min(n.pSpread, 80.f)));
+    for (int i = 0; i < (int)n.pAmount; i++) {
+        Vec3 j{blinkRand(-spread, spread), blinkRand(-spread, spread), blinkRand(-spread, spread)};
         SmokeP p;
+        p.burst = burst;
         p.p = o;
-        p.v = d * (blinkRand(14.4f, 22.15f) * sc);
-        p.life = blinkRand(4.5f, 6.f);
-        p.s0 = blinkRand(14.f, 14.95f) * sc;
+        p.v = normalize(dir + j) * (blinkRand(n.pVmin, n.pVmax) * sc);
+        p.g = n.pGrav;
+        p.life = n.pLife;
+        p.s0 = blinkRand(n.pSmin, n.pSmax) * sc;
+        p.a0 = 0.15f;   // mat_smoke's 0.055 doesn't show on the 3DS panel: as the other emitters (docs/decisions.md)
         smoke_.push_back(p);
     }
 }
@@ -933,6 +977,8 @@ void Flow::queueRevive() {
         sfx("speaker parent/heartbeat effect");
         blackout_ = false;
         revival_ = 1.f;
+        revivalT_ = 0.f;   // anim_pp "revival brightness"
+        snapIn_ = true;    // the view blocker is simply hidden: no fade from black
         shake_ = 0.3f;
         if (nDefib_ >= 0) table_->setVisible(nDefib_, true);
         play(pDefib_, "RESET");
@@ -1004,6 +1050,7 @@ void Flow::updateEffects(float dt) {
         sfxStop("speaker parent/ambience_restroom");
     }
     revival_ = std::max(0.f, revival_ - dt / 1.5f);
+    if (revivalT_ >= 0.f && (revivalT_ += dt) > 4.f) revivalT_ = -1.f;
     if (ppT_ >= 0.f) { ppT_ += dt; if (ppT_ > 2.f && ppTo_ >= 1.f) ppT_ = -1.f; }
     updateEmitters(dt);
     for (int s = 0; s < 2; s++) {
@@ -1041,18 +1088,12 @@ void Flow::updateEffects(float dt) {
         SmokeP& p = smoke_[i];
         p.age += dt;
         if (p.age >= p.life) { p = smoke_.back(); smoke_.pop_back(); continue; }
-        if (p.muzzle) {
-            p.v = p.v * std::exp(-3.5f * dt) + Vec3{blinkRand(-1.f, 1.f), blinkRand(-0.6f, 0.8f), blinkRand(-1.f, 1.f)} * (dt * 1.2f);
-            p.v.z -= 0.84f * dt * 0.3f;
-        } else {
-            p.v = p.v + p.g * dt;   // the process material's gravity, no damping
-        }
+        p.v = p.v + p.g * dt;   // the process material's gravity, no damping
         p.p = p.p + p.v * dt;
         float t = p.age / p.life;
-        float grow = t < 0.326f ? 0.032f + (1.f - 0.032f) * (t / 0.326f) : 1.f;   // the scale curve
-        float fade = std::min(1.f, (p.life - p.age) / 1.5f);
-        if (!p.muzzle) { grow = p.c0 + (p.c1 - p.c0) * t; fade = 1.f; }   // the scale curve; no colour ramp
-        gfx::Puff pf{p.p, p.s0 * grow * (p.muzzle ? 0.6f : 1.f), p.a0 * fade};
+        // the scale curve: the gun's smoke (0.032 -> 1 by 32.6 % of its life, then flat); the others' two ends
+        float grow = p.burst >= 0 ? (t < 0.326f ? 0.032f + (1.f - 0.032f) * (t / 0.326f) : 1.f) : p.c0 + (p.c1 - p.c0) * t;
+        gfx::Puff pf{p.p, p.s0 * grow, p.a0};
         if (p.light >= 0) {
             // lit by its light: Godot's omni falloff (1 - d/range), energy scaled to the panel
             const Node& L = table_->node(p.light);
@@ -1220,7 +1261,7 @@ void Flow::syncItemProps() {
     Item moving = move_.on ? move_.it : held_;
     if (moving != Item::None && itemScene_[(int)moving]) {
         const ItemPlace& ip = layout_.items[0][(int)moving];
-        Vec3 p = ip.inHandPos, r = ip.inHandRot;
+        Vec3 p = inHand(ip), r = ip.inHandRot;
         if (move_.on) movePose(p, r);
         props_.push_back({itemScene_[(int)moving], itemParentWorld() * trs(p, r) * itemFix_[(int)moving], true});
     }
@@ -1286,6 +1327,7 @@ void Flow::onMethod(const MethodCall& c) {
     int side = path.find("enemy side") != std::string::npos ? 1 : 0;
     if (m == "EjectShell") {
         tintEject(side, lastShot_);
+        if (lastShot_ == Shell::Live) burstSmoke(nSmokeChamber_, 1);   // ShellEjectManager.EjectShell
         play(pEject_[side], side ? "eject shell" : "ejecting shell_player1");
     } else if (m == "BeerEjection_player" || m == "BeerEjection_dealer") {
         int s = m == "BeerEjection_dealer" ? 1 : 0;
@@ -1379,6 +1421,19 @@ void Flow::onMethod(const MethodCall& c) {
 }
 
 // ----------------------------------------------------------------------------------------- begin
+void Flow::newRun() {
+    signed_ = false;
+    name_.clear();
+    skipIntro_ = false;
+    readSwapIntro_ = readDistIntro_ = false;
+    gridHintShown_ = false;
+    trueDeathSetup_ = false;
+    for (char& c : letters_) c = 0;
+    marker_ = 0;
+    punched_ = 0;
+    for (int i = 0; i < 6; i++) if (nLed_[i] >= 0) table_->setVisible(nLed_[i], true);   // signing hid them
+}
+
 void Flow::begin(Mode mode, uint32_t seed) {
     musicOn_ = true;
     cutterDialogueRead_ = false;   // playerData.cutterDialogueRead: once a run
@@ -1443,6 +1498,15 @@ void Flow::begin(Mode mode, uint32_t seed) {
 // IntroManager.MainBathroomStart: the idle bathroom camera; the view clears after 0.5 s with the music (behind its
 // low-pass) and the restroom ambience; 3 s later the bathroom door can be opened.
 void Flow::startIntro() {
+    // the bathroom, lobby and club: hidden once a game reaches the table, and the scene is not reloaded when a run
+    // goes back to the menu (the original reloads main.tscn), so a second intro walked through them dark, the doors
+    // still open from the last walk: both back as the scene loads them, as revivalBathroom does
+    for (const NodeRest& r : introRest_) {
+        Node& nd = table_->node(r.node);
+        nd.pos = r.pos; nd.rot = r.rot; nd.scl = r.scl; nd.quat = r.quat; nd.useQuat = r.useQuat; nd.visible = r.visible;
+        table_->touch(r.node);
+    }
+    showClub();
     introCam_ = true;
     introStage_ = 0;
     blackout_ = true;
@@ -1893,7 +1957,7 @@ void Flow::grabNextItem() {
     }
     held_ = it;
     const ItemPlace& ip = layout_.items[0][(int)it];
-    move_ = ItemMove{true, it, ip.briefcasePos, ip.briefcaseRot, ip.inHandPos, ip.inHandRot, 0.f, 0.45f, -1};
+    move_ = ItemMove{true, it, ip.briefcasePos, ip.briefcaseRot, inHand(ip), ip.inHandRot, 0.f, 0.45f, -1};
     grabSound();
     syncItemProps();
     // first free slot as the default; slots can be chosen once the item is nearly in hand
@@ -1949,7 +2013,10 @@ void Flow::dealerItemsAppear() {
         syncItemProps();
     });
     seq_.wait(0.45f);
-    seq_.call([this] { play(pBriefcase_, "hide briefcase"); boxOut_ = false; });
+    seq_.call([this] {
+        play(pBriefcase_, "hide briefcase");
+        boxOut_ = false;
+    });
     seq_.wait(1.f);
     seq_.call([this] { camGo("home"); });
     seq_.wait(0.9f);
@@ -2071,7 +2138,10 @@ void Flow::afterTurn() {
         if (w > 0.f) seq_.wait(w);
         seq_.call([this] { camGo("enemy cuffs close"); });
         seq_.wait(0.3f);
-        seq_.call([this, dealerBreak] { play(pDealerHands_, dealerBreak ? "dealer break cuffs" : "dealer check handcuffs"); });
+        seq_.call([this, dealerBreak] {
+            play(pDealerHands_, dealerBreak ? "dealer break cuffs" : "dealer check handcuffs");
+            sfx(dealerBreak ? "speaker parent/dealer break handcuffs" : "speaker parent/dealer check handcuffs");   // DealerCheckHandCuffs
+        });
         seq_.wait(dealerBreak ? 1.2f : 0.9f);
     }
     if (skippedPlayer || playerBreak) {
@@ -2099,6 +2169,24 @@ void Flow::afterTurn() {
         seq_.call([this] { dealerTurn(); });
         break;
     case Phase::RoundOver:
+        // RoundManager.StartRound -> HandcuffManager.RemoveAllCuffsRoutine: whoever is still cuffed when the load
+        // runs out breaks free on screen. Skipping the dealer's "break cuffs" left his cuffed hands on the table, and
+        // his normal hands came back beside them at his next pickup.
+        if (rules_.cuffed(Side::Dealer)) {
+            seq_.call([this] { camGo("enemy cuffs close"); });
+            seq_.wait(0.3f);
+            seq_.call([this] {
+                play(pDealerHands_, "dealer break cuffs");
+                sfx("speaker parent/dealer break handcuffs");
+            });
+            seq_.wait(0.47f);
+        }
+        if (rules_.cuffed(Side::Player)) {
+            seq_.call([this] { camGo("check handcuffs"); });
+            seq_.wait(0.6f);
+            seq_.call([this] { play(pCuffBar_, "player break handcuffs"); });
+            seq_.wait(0.8f);
+        }
         seq_.call([this] {
             if (nCuffBar_ >= 0) table_->setVisible(nCuffBar_, false);
             rules_.startRound();
@@ -2216,6 +2304,8 @@ void Flow::playerUse(int slot, bool stolen) {
             seq_.call([this] {
                 sfx("speaker parent/heartbeat effect");
                 revival_ = 1.f;
+        revivalT_ = 0.f;   // anim_pp "revival brightness"
+        snapIn_ = true;    // the view blocker is simply hidden: no fade from black
                 shake_ = 0.3f;
                 blackout_ = false;
                 speakersOff_ = false;
@@ -2298,6 +2388,7 @@ void Flow::playerShoot(Target t) {
             play(pShotgun_, "RESET");
             tintEject(0, Shell::Live);
             play(pEject_[0], "ejecting shell_player1");
+            burstSmoke(nSmokeChamber_, 1);   // DeathEjection: a live shell
         } else if (s == Shell::Live) {
             if (rules_.health(Side::Dealer) == 0) killShot();
             dealerDeath(true);
@@ -2358,6 +2449,7 @@ void Flow::dealerDeath(bool byPlayer) {
             play(pShotgun_, "enemy return shotgun self");
             tintEject(1, Shell::Live);
             play(pEject_[1], "eject shell");
+            burstSmoke(nSmokeChamber_, 1);
         }
         setDealerCrushed(true);
         play(pDealer_, "dealer fly away");
@@ -2667,6 +2759,8 @@ void Flow::revivalBathroom() {
         play(pSmoker_, "revive player");
         shake_ = 0.3f;
         revival_ = 1.f;
+        revivalT_ = 0.f;   // anim_pp "revival brightness"
+        snapIn_ = true;    // the view blocker is simply hidden: no fade from black
         blackout_ = false;
         revivalMusic_ = true;
         musicOn_ = true;
@@ -2856,6 +2950,11 @@ void Flow::batchWon() {
             rules_.nextBatch();
             take();
             syncItemProps();
+            // whoever was still cuffed when the round was won is free in the next: the dealer's cuffed pair stayed
+            // shown (his free hands came back beside it) and your cuff bar stayed up
+            resetDealerHands();
+            if (nCuffBar_ >= 0) table_->setVisible(nCuffBar_, false);
+            play(pCuffBar_, "RESET");
             batchIntro();
         }
     });
@@ -2863,6 +2962,67 @@ void Flow::batchWon() {
 
 // ------------------------------------------------------------------------------------------ update
 void Flow::update(float dt, const Input& inRaw) {
+#if BR3DS_DEV
+    {   // dev: log any frame where one of the dealer's hands shows two hand models at once
+        static std::string lastDup[2];
+        for (int h = 0; h < 2; h++) {
+            std::string dup;
+            int n = 0;
+            if (nHandParent_[h] >= 0 && table_->node(nHandParent_[h]).visible)
+                for (int c : table_->node(nHandParent_[h]).children) {
+                    const Node& cn = table_->node(c);
+                    if (!cn.visible || std::strncmp(cn.name, "dealer hand", 11) != 0) continue;
+                    // shown only if a mesh under it is (the cuffed hands' parent stays visible with both hands hidden)
+                    std::vector<int> st{c};
+                    bool shown = false;
+                    while (!st.empty() && !shown) {
+                        const Node& x = table_->node(st.back());
+                        st.pop_back();
+                        if (!x.visible || std::strcmp(x.name, "dealer handcuffs parent") == 0) continue;   // the cuffs, not a hand
+                        if (x.mesh >= 0) shown = true;
+                        for (int k : x.children) st.push_back(k);
+                    }
+                    if (shown) { n++; dup += std::string(" [") + cn.name + "]"; }
+                }
+            if (n < 2) dup.clear();
+            if (dup != lastDup[h]) {
+                if (!dup.empty()) at::log("HANDDUP %s:%s", h ? "right" : "left", dup.c_str());
+                lastDup[h] = dup;
+            }
+        }
+        // ...and across the two: the cuffed pair (under the left parent) with any other hand model shown
+        static std::string lastPair;
+        std::string pair;
+        auto shownModel = [&](int root) {
+            std::vector<int> st{root};
+            while (!st.empty()) {
+                int i = st.back();
+                st.pop_back();
+                const Node& x = table_->node(i);
+                if (!x.visible || std::strcmp(x.name, "dealer handcuffs parent") == 0) continue;
+                if (x.mesh >= 0) return true;
+                for (int k : x.children) st.push_back(k);
+            }
+            return false;
+        };
+        bool cuffedShown = false;
+        std::string others;
+        for (int h = 0; h < 2; h++) {
+            if (nHandParent_[h] < 0 || !table_->node(nHandParent_[h]).visible) continue;
+            for (int c : table_->node(nHandParent_[h]).children) {
+                const Node& cn = table_->node(c);
+                if (std::strncmp(cn.name, "dealer hand", 11) != 0 || !shownModel(c)) continue;
+                if (std::strcmp(cn.name, "dealer hand_handcuffed parent") == 0) cuffedShown = true;
+                else others += std::string(" [") + cn.name + "]";
+            }
+        }
+        if (cuffedShown && !others.empty()) pair = others;
+        if (pair != lastPair) {
+            if (!pair.empty()) at::log("HANDDUP cuffed pair with%s", pair.c_str());
+            lastPair = pair;
+        }
+    }
+#endif
     if (slowT_ >= 0.f) {
         slowT_ += dt * speed * timeScale_;   // Godot's process delta is itself scaled by time_scale
         float c = godotEase(clampf(slowT_ / 7.f, 0.f, 1.f), 0.4f);
@@ -2950,7 +3110,7 @@ void Flow::update(float dt, const Input& inRaw) {
             // PlaceDownItem: from where it is now to the slot (grid parent + the item's offset)
             Vec3 p0, r0;
             const ItemPlace& ip = layout_.items[0][(int)placing];
-            p0 = ip.inHandPos; r0 = ip.inHandRot;
+            p0 = inHand(ip); r0 = ip.inHandRot;
             if (move_.on) movePose(p0, r0);
             int g = nGrid_[0][cursor_];
             Vec3 p1 = (g >= 0 ? table_->node(g).pos : Vec3{}) + ip.offsetPos;

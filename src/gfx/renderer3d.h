@@ -75,10 +75,21 @@ struct Settings {
     int cullOffBit = -1;        // dev: no culling for table-scene nodes whose index has this bit (finding a mesh)
     float stereoDepth = 0.6f;   // world units of eye separation at full slider
     float focal = 4.0f;         // zero-parallax distance
-    bool dealerView = false;    // option: on your turn the top screen looks up at the dealer, the item texts go below
-    int stereoLights = 4;       // lights per draw with the 3D slider up (8 in mono)
+    bool dealerView = true;     // option: on your turn the top screen looks up at the dealer, the item texts go below
+    int stereoLights = 8;       // lights per draw with the 3D slider up. All 8, as in mono: with 4, each draw kept only
+                                // the strongest (the shadowed lamps) and lost the fill, so 3D's shadows came out much harsher
     float sliderOverride = -1.f;
-    int devIsolate[2] = {-1, -1};   // dev (the README's monitor render): the top screen draws only these subtrees
+    // the shells (the console's fragment lighting left them dark): 0 that lighting, 1 lit flat by the CPU,
+    // 2 lit per vertex by their own shader (shell.v.pica), with a highlight
+    int shellLight = 2;
+    float cpuLitFacing = 0.35f;   // flat: their average facing (N.L) toward a light (matched to the lit draw in the emulator)
+    // per vertex: the shells' colours, matched to the original's look on screen (its grading greys the blanks and
+    // lifts the live shell); the plastic picked by its hue (blue: blank), the caps (textured) by a gain
+    float shellLive[3] = {0.64f, 0.34f, 0.38f};
+    float shellBlank[3] = {0.24f, 0.34f, 0.41f};
+    float shellCapGain = 0.86f;
+    float shellCasingShrink = 0.985f;   // the casing drawn this much thinner, so the brass sleeve lies outside it
+    float shellSpec = 0.f;        // per vertex: a highlight (x4 in the combiner); 0 as the original (metallic_specular 0)
     bool costDump = false;      // dev: write the costliest draws to sdmc:/br3ds/costs.txt once   // dev tests: the 3D slider as if set to this (-1: the real slider)
 };
 
@@ -150,7 +161,7 @@ void setPostContrast(float k);
 
 bool init();
 void exit();
-bool loadTextures(const char* dir);
+bool loadTextures(const char* dir, bool lowMemory = false);   // lowMemory: mipmapped textures a size down
 Settings& settings();
 const Stats& stats();
 

@@ -42,7 +42,7 @@ public:
         float fade = 0.f;      // buttons fade in with the splash
         bool enabled = false;  // after the splash
     };
-    enum class TitleAction { None, Start, StartDouble, Exit, Volume, Settings, Move, Press };
+    enum class TitleAction { None, Start, StartDouble, Exit, Volume, Settings, Move, Press, ResetProgress };
     // Input (D-pad/A/B and touch) and drawing of the bottom screen on the title. Returns what happened.
     // bg/bgCam: the menu scene seen just below the top screen's view (the shells fall through both)
     TitleAction title(TitleMenu& m, const std::vector<std::string>& credits, u32 down, float dt, const char* devLine,
@@ -158,6 +158,8 @@ private:
 
     // touch
     bool wasTouching_ = false;
+    bool resetArmed_ = false;   // OPTIONS > RESET PROGRESS pressed once: the next press confirms
+    float resetDone_ = 0.f;     // seconds left showing PROGRESS RESET
     int downX_ = 0, downY_ = 0, lastX_ = 0, lastY_ = 0;
     int pressSlot_ = -1;        // item under the stylus since touch-down
     bool pressGun_ = false;

@@ -25,6 +25,7 @@ struct Sound {
     std::string stem;
     s16* pcm = nullptr;   // linear memory (short sounds)
     u32 samples = 0;
+    int rate = kRate;     // kRate, or half of it for a longer sound kept in low memory
 };
 std::vector<Sound> gSounds;
 
@@ -233,7 +234,7 @@ int playStream(int sound, float gain, float pitch, bool loop, float start) {
 
 float dbToGain(float db) { return std::pow(10.f, db / 20.f); }
 
-bool init() {
+bool init(bool lowMemory) {
     Result r = ndspInit();
     gStatus.ndsp = (int)r;
     gOk = R_SUCCEEDED(r);
@@ -276,10 +277,27 @@ bool init() {
         // leave the GPU heap a reserve: buffers made later in play (skinned meshes, the counter's name)
         // come from it, and with it spent the dealer's eyes failed to allocate
         constexpr u32 kReserve = 2 * 1024 * 1024;
-        s.pcm = size > 0 && linearSpaceFree() > (u32)size + kReserve ? static_cast<s16*>(linearAlloc(size)) : nullptr;
-        if (s.pcm && std::fread(s.pcm, 1, size, f) == (size_t)size) {
-            s.samples = (u32)(size / 2);
-            DSP_FlushDataCache(s.pcm, size);
+        // low memory (an Old 3DS): a sound over 32 KB is kept at half the rate, each pair of samples averaged
+        bool half = lowMemory && size > 32 * 1024;
+        long keep = half ? (size / 4) * 2 : size;
+        s.pcm = size > 0 && linearSpaceFree() > (u32)keep + kReserve ? static_cast<s16*>(linearAlloc(keep)) : nullptr;
+        bool read = false;
+        if (s.pcm && half) {
+            s16 chunk[2048];
+            long n = keep / 2, at = 0;   // output samples
+            while (at < n) {
+                long want = std::min<long>(2048, (n - at) * 2);
+                if ((long)std::fread(chunk, 2, want, f) != want) break;
+                for (long k = 0; k + 1 < want; k += 2) s.pcm[at++] = (s16)(((int)chunk[k] + chunk[k + 1]) / 2);
+            }
+            read = at == n;
+            if (read) { s.samples = (u32)n; s.rate = kRate / 2; }
+        } else if (s.pcm) {
+            read = std::fread(s.pcm, 1, size, f) == (size_t)size;
+            if (read) s.samples = (u32)(size / 2);
+        }
+        if (read) {
+            DSP_FlushDataCache(s.pcm, keep);
             gStatus.resident++;
         } else if (s.pcm) {
             linearFree(s.pcm);
@@ -290,7 +308,11 @@ bool init() {
     LightLock_Init(&gLock);
     for (auto& s : gStreams)
         for (auto& p : s.pcm) p = static_cast<s16*>(linearAlloc(kStreamFrames * 2 * sizeof(s16)));
+    // a New 3DS's spare core 2 first; an Old 3DS has only cores 0 and 1 (asking it for core 2 brought the emulator down)
+    bool isNew = false;
+    APT_CheckNew3DS(&isNew);
     for (int core : {2, 1, 0}) {
+        if (core == 2 && !isNew) continue;
         gThread = threadCreate(streamThread, nullptr, 32 * 1024, 0x18, core, false);
         if (gThread) { gStatus.streamCore = core; break; }
     }
@@ -342,17 +364,17 @@ int play(int sound, float gain, float pitch, bool loop, float startSec, float en
     ndspChnWaveBufClear(ch);
     ndspChnReset(ch);
     ndspChnSetInterp(ch, NDSP_INTERP_LINEAR);
-    ndspChnSetRate(ch, kRate * std::max(0.05f, pitch));
+    ndspChnSetRate(ch, s.rate * std::max(0.05f, pitch));
     ndspChnSetFormat(ch, NDSP_FORMAT_MONO_PCM16);
     v.sound = sound;
     v.handle = gNextHandle++;
     v.gain = gain;
     v.started = svcGetSystemTick();
     mix(ch, gain * gMaster);
-    u32 skip = std::min<u32>(s.samples, (u32)(std::max(0.f, startSec) * kRate));
+    u32 skip = std::min<u32>(s.samples, (u32)(std::max(0.f, startSec) * s.rate));
     std::memset(&v.wb, 0, sizeof v.wb);
     v.wb.data_pcm16 = s.pcm + skip;
-    u32 trim = std::min<u32>(s.samples - skip, (u32)(std::max(0.f, endTrimSec) * kRate));
+    u32 trim = std::min<u32>(s.samples - skip, (u32)(std::max(0.f, endTrimSec) * s.rate));
     v.wb.nsamples = s.samples - skip - trim;
     v.wb.looping = loop;
     if (v.wb.nsamples == 0) { v.handle = 0; return 0; }
@@ -404,7 +426,8 @@ void setGain(int handle, float gain) {
 void setPitch(int handle, float pitch) {
     if (!gOk || !handle) return;
     for (int c = kFirstVoice; c < kChannels; c++)
-        if (gVoices[c].handle == handle) ndspChnSetRate(c, kRate * std::max(0.05f, pitch));
+        if (gVoices[c].handle == handle && gVoices[c].sound >= 0)
+            ndspChnSetRate(c, gSounds[gVoices[c].sound].rate * std::max(0.05f, pitch));
     LightLock_Lock(&gLock);
     for (auto& s : gStreams)
         if (s.handle == handle) { s.pitch = pitch; s.rateDirty = true; }

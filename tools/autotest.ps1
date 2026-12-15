@@ -12,7 +12,7 @@ param(
     [string] $Out = "build/at",
     [string] $Rom = "br3ds.3dsx",
     [int] $Timeout = 180,
-    [string] $Azahar = "$env:LOCALAPPDATA\Programs\azahar\azahar-windows-msvc-2127.1\azahar.exe"
+    [string] $Azahar = "$env:LOCALAPPDATA\Programs\azahar\azahar-windows-msvc-2127.1.1\azahar.exe"
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot

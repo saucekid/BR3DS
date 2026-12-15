@@ -45,6 +45,7 @@ struct Node {
     uint32_t layers = 1;
     float transparency = 0;
     float tint = 1.f;            // runtime brightness multiplier (decision text hover)
+    bool shellLit = false;       // drawn as the shells are: lit per vertex, no shadow (the ejected and examined shells)
     Mat34 world = Mat34::identity();
     bool localDirty = true;    // local transform/visibility changed since the last updateTransforms
     bool subtreeDirty = true;  // some descendant has localDirty
@@ -213,6 +214,7 @@ public:
     const std::vector<Surface>& surfaces() const { return surfaces_; }
     const std::vector<Skin>& skins() const { return skins_; }
     const uint8_t* vertexBlob() const { return vblob_; }
+    size_t dataBytes() const { return size_; }   // what the heap holds of the file
     size_t vertexBlobSize() const { return vsize_; }
     const uint8_t* indexBlob() const { return iblob_; }
     size_t indexBlobSize() const { return isize_; }

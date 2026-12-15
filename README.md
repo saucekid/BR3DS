@@ -21,7 +21,7 @@
 
 1. Build `br3ds.cia` (below).
 2. Put it on the SD card.
-3. Install with FBI. New 3DS, New 3DS XL and New 2DS XL only.
+3. Install with FBI. Made for the New 3DS, New 3DS XL and New 2DS XL. The Old 3DS family is experimental: textures load a size smaller, longer sounds play at half the sample rate, and the frame rate is capped at 30.
 
 ## Controls
 

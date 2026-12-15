@@ -109,8 +109,24 @@ public:
     // the counter's runtime text: the signed name, and "<NAME> WINS!" (tr PLAYERWIN) while it shows
     int playerNameNode() const { return nPlayerName_; }
     int playerWinNode() const { return nPlayerWin_; }
+    void devLastShell() { rules_.devSetShells({game::Shell::Blank}); }   // dev: one blank left, so the next shot ends the load
+    void devLiveShell() { rules_.devSetShells({game::Shell::Live, game::Shell::Blank, game::Shell::Blank}); }
+    // dev: on your turn, give yourself the item and use it at once (as choosing its slot and pressing A)
+    void devUse(Item it) {
+        if (prompt_ != Prompt::Turn) return;
+        rules_.devGiveItem(Side::Player, it);
+        syncItemProps();
+        for (int s = 0; s < kGridSlots; s++)
+            if (rules_.inventory(Side::Player).slots[s].item == it && rules_.canUse(s)) { cursor_ = s; playerUse(s, false); return; }
+    }
+    // dev: the dealer on his last charge and a live shell up next (a shot at him ends the round)
+    void devDealerLast() { rules_.devSetHealth(Side::Dealer, 1); rules_.devSetShells({Shell::Live, Shell::Blank}); refreshHealth(); }
+    void devCuffMe() { rules_.devCuff(game::Side::Player); if (nCuffBar_ >= 0) table_->setVisible(nCuffBar_, true); play(pCuffBar_, "RESET"); }
+    void devCuffEnd() { rules_.devCuff(Side::Dealer); rules_.devSetShells({Shell::Blank}); play(pDealerHands_, "dealer get handcuffed"); }   // dev: the dealer cuffed on the last shell
+    // A run started from the title: MenuManager.Start clears the save before main.tscn loads, so the waiver, the
+    // name and the first-time introductions all come back. (A retry after death keeps them, as the save does.)
+    void newRun();
     void devSigned() { signed_ = true; name_ = "dev"; skipIntro_ = true; }   // dev: skip the intro and the waiver
-    void devLogo() { name_ = "BR3DS"; setCounterOn(true); }   // dev: the counter on with BR3DS as the name (README render)
     int introStage() const { return introStage_; }   // 0 bathroom door, 1 backroom door
     void devGive(Item it, Side who = Side::Player) { rules_.devGiveItem(who, it); syncItemProps(); }   // dev: abandon the current sequence and start a batch
 
@@ -120,7 +136,6 @@ public:
     const std::string& dialogue() const { return dialogue_; }
     int dialogueSerial() const { return dialogueSerial_; }   // changes whenever a line is (re)shown: restart typing
     bool blackout() const { return blackout_; }
-    float flash() const { return revival_ * 0.6f; }
     // the muzzle flash's contrast spike over the frame's own (0.8): 2.65 -> 0.8 on Godot's two-key cubic, as a
     // factor (1 = none)
     float muzzleContrast() const {
@@ -131,10 +146,18 @@ public:
     // anim_pp "adrenaline brightness": the environment's brightness 1.49 -> 3.49 in 0.4 s, held to 2.7 s, back
     // by 8 s; as a multiplier on the lights (1 = normal)
     float brightness() const {
-        if (adrT_ < 0.f) return 1.f;
-        float k = adrT_ < 0.4f ? adrT_ / 0.4f : adrT_ < 2.7f ? 1.f : std::max(0.f, 1.f - (adrT_ - 2.7f) / 5.3f);
-        return 1.f + k * (3.49f / 1.49f - 1.f);
+        float b = 1.f;
+        if (adrT_ >= 0.f) {
+            float k = adrT_ < 0.4f ? adrT_ / 0.4f : adrT_ < 2.7f ? 1.f : std::max(0.f, 1.f - (adrT_ - 2.7f) / 5.3f);
+            b = 1.f + k * (3.49f / 1.49f - 1.f);
+        }
+        // anim_pp "revival brightness": the environment brightness 5.44 -> 1.49 over 4 s, from the moment you are
+        // brought back (the view overexposed, settling)
+        if (revivalT_ >= 0.f) b = std::max(b, 1.f + (1.f - revivalT_ / 4.f) * (5.44f / 1.49f - 1.f));
+        return b;
     }
+    // the view shown at once (DeathManager hides the view blocker; no fade from black). Read once.
+    bool takeSnapIn() { bool s = snapIn_; snapIn_ = false; return s; }
     // anim_pp "brightness fade out" / "fade in": the environment brightness 1.49 <-> 0.01 over 2 s. Godot's
     // brightness scales the whole frame, so it is drawn as black over the view: ppBlack() = 1 - ppMul()
     float ppBlack() const { return 1.f - ppMul(); }
@@ -416,7 +439,7 @@ private:
     bool gunShaking_ = false;
     void updateShakes(float dt);
     // effects
-    struct SmokeP { Vec3 p, v; float age = 0, life = 6, s0 = 1; bool muzzle = true; Vec3 g{0, 0, 0}; float a0 = 0.054f, c0 = 1, c1 = 1; int light = -1; };
+    struct SmokeP { Vec3 p, v; float age = 0, life = 6, s0 = 1; bool muzzle = true; int burst = -1; Vec3 g{0, 0, 0}; float a0 = 0.054f, c0 = 1, c1 = 1; int light = -1; };
     std::vector<SmokeP> smoke_;
     std::vector<gfx::Puff> puffs_;
     // every other smoke emitter (the cigarette's lighter and exhale, the chamber, the smoking man), run from its own
@@ -428,9 +451,11 @@ private:
     float cigT_ = -1.f;
     bool cigDealer_ = false;
     int cigMed_ = 0;   // HealthCounter.overriding_medicine: 1 adding (beep), 2 losing (noise)
-    int nMuzzleModel_ = -1, nMuzzleLight_ = -1, nSmoke_ = -1, nDefib_ = -1, pDefib_ = -1;
+    int nMuzzleModel_ = -1, nMuzzleLight_ = -1, nSmoke_ = -1, nSmokeChamber_ = -1, nDefib_ = -1, pDefib_ = -1;
     int nTextYou_ = -1, nTextDealer_ = -1;
     bool muzzleFresh_ = false;
+    float revivalT_ = -1.f;
+    bool snapIn_ = false;
     float muzzleT_ = -1.f, revival_ = 0.f, textFade_ = 0.f, textTint_[2] = {0.4f, 0.4f};
     std::vector<Cue> sounds_;
     bool musicOn_ = false;
@@ -521,6 +546,9 @@ private:
         if (!c.empty()) sfx("speaker parent/dealer hands crack", 1.f, c[rand() % c.size()]);
     }
     void fireLive();
+    void burstSmoke(int node, int burst);
+    Vec3 boxCamShift() const;               // the item box camera's offset from the original's socket (world)
+    Vec3 inHand(const ItemPlace& ip) const;  // an item held over the open box, moved with that camera   // SmokeController.SpawnSmoke: 0 the barrel, 1 the chamber
     void queueRevive();
     void updateEffects(float dt);
     void movePose(Vec3& p, Vec3& r) const;

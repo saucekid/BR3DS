@@ -20,6 +20,7 @@
 
 #include "scene3d_shbin.h"
 #include "shadow_shbin.h"
+#include "shell_shbin.h"
 
 namespace br {
 void* gpuAlloc(size_t size) { return linearAlloc(size); }
@@ -42,6 +43,12 @@ constexpr int kLightSlots = 8;
 DVLB_s* g_dvlb = nullptr;
 shaderProgram_s g_prog;
 int g_locProj, g_locMV, g_locUV, g_locShadow;
+// the shells' own program: lit per vertex (shell.v.pica), not by the fragment lighting
+DVLB_s* g_shellDvlb = nullptr;
+shaderProgram_s g_shellProg;
+int g_shLocLightPos = -1, g_shLocLightCol = -1, g_shLocDiffuse = -1, g_shLocEmission = -1;
+bool g_shellProgOk = false;
+
 DVLB_s* g_shadowDvlb = nullptr;
 shaderProgram_s g_shadowProg;
 int g_sLocProj, g_sLocMV, g_sLocDepth;
@@ -204,6 +211,15 @@ struct Draw {
     uint32_t lightMask;
     bool under = false;   // below the table top, inside its footprint: every lamp's light is blocked by the table
     bool noShadow = false; // takes no shadow from the map (the shells)
+    // lit by the CPU (the shells): the lights' sum at the object's centre, drawn unshaded. On the console the
+    // fragment lighting left the shells near black at some camera angles, which the emulator never showed.
+    bool cpuLit = false;
+    float cpuLight[3] = {0, 0, 0};   // linear, before the albedo
+    // lit per vertex (the shell program): up to four lights, their colour already carrying the falloff to the shell
+    bool vtxLit = false;
+    int vlCount = 0;
+    int vlCand[4];
+    float vlCol[4][4];
     float area = 0.f;     // fraction of the target its screen bounds cover (the GPU cost estimate)
     // worked out by the first eye and reused by the second (the view is the same; only the projection differs)
     bool cached = false;
@@ -634,6 +650,22 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
         if (d.node->tint != 1.f) { albedo.x *= d.node->tint; albedo.y *= d.node->tint; albedo.z *= d.node->tint; }
         // under the table: the original's lamps each shadow from their own angle, so little reaches down there
         if (d.under && !unshaded) { albedo.x *= kUnderTable; albedo.y *= kUnderTable; albedo.z *= kUnderTable; }
+        bool vtx = d.vtxLit && !unshaded && !g_settings.debugLight;
+        if (vtx) unshaded = true;
+        if (d.cpuLit && !unshaded && !g_settings.debugLight) {
+            // what the lit path makes of it: 4 x (emission + albedo x light), the glossy share as emission
+            Color a = albedo;
+            float lin[3] = {toLinear(a.x), toLinear(a.y), toLinear(a.z)};
+            float em[3] = {0, 0, 0};
+            if (m && (m->flags & MF_EMISSION))
+                for (int c = 0; c < 3; c++) em[c] = toLinear((&m->emission.x)[c]) * m->emissionEnergy * 0.25f;
+            if (m && (m->flags & MF_GLOSSY)) for (int c = 0; c < 3; c++) em[c] += lin[c] * 0.12f;
+            for (int c = 0; c < 3; c++) {
+                float v = clampf(4.f * (em[c] + lin[c] * d.cpuLight[c]), 0.f, 1.f);
+                (&albedo.x)[c] = std::pow(v, 1.f / 2.2f);   // the unshaded path linearises the albedo again
+            }
+            unshaded = true;
+        }
         if (!unshaded) {
             if (m != g_ds.mat || d.under != g_ds.matUnder) {
                 g_ds.matUnder = d.under;
@@ -693,7 +725,55 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
                 albedo.z = std::max(albedo.z, m->emission.z * m->emissionEnergy);
             }
         }
-        setupLightStages(!unshaded, albedo);
+        if (vtx) {
+            C3D_BindProgram(&g_shellProg);
+            // stage 0: the texture squared (linear, as the lit path); stage 1: (that x the vertex colour + the
+            // highlight, the vertex alpha, in white) x4
+            C3D_TexEnv* e = C3D_GetTexEnv(0);
+            C3D_TexEnvInit(e);
+            C3D_TexEnvSrc(e, C3D_RGB, GPU_TEXTURE1, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+            C3D_TexEnvFunc(e, C3D_RGB, GPU_MODULATE);
+            C3D_TexEnvSrc(e, C3D_Alpha, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
+            C3D_TexEnvFunc(e, C3D_Alpha, GPU_REPLACE);
+            C3D_TexEnvColor(e, rgba(1, 1, 1, albedo.w));
+            C3D_TexEnv* e1 = C3D_GetTexEnv(1);
+            C3D_TexEnvInit(e1);
+            C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+            C3D_TexEnvOpRgb(e1, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_COLOR, GPU_TEVOP_RGB_SRC_ALPHA);
+            C3D_TexEnvFunc(e1, C3D_RGB, GPU_MULTIPLY_ADD);
+            C3D_TexEnvScale(e1, C3D_RGB, GPU_TEVSCALE_4);
+            C3D_TexEnvSrc(e1, C3D_Alpha, GPU_PREVIOUS, GPU_PREVIOUS, GPU_PREVIOUS);
+            C3D_TexEnvFunc(e1, C3D_Alpha, GPU_REPLACE);
+            g_stage01 = -1;   // the next ordinary draw sets its stages again
+            Color sa = albedo;
+            if (m && (m->flags & MF_GLOSSY)) {
+                const float* t = sa.z > sa.x ? g_settings.shellBlank : g_settings.shellLive;
+                sa.x = t[0]; sa.y = t[1]; sa.z = t[2];
+            } else {
+                sa.x *= g_settings.shellCapGain; sa.y *= g_settings.shellCapGain; sa.z *= g_settings.shellCapGain;
+            }
+            float lin[3] = {toLinear(sa.x), toLinear(sa.y), toLinear(sa.z)};
+            float em[3] = {0, 0, 0};
+            if (m && (m->flags & MF_EMISSION))
+                for (int c = 0; c < 3; c++) em[c] = toLinear((&m->emission.x)[c]) * m->emissionEnergy * 0.25f;
+            if (m && (m->flags & MF_GLOSSY)) for (int c = 0; c < 3; c++) em[c] += lin[c] * 0.12f;
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, g_shLocDiffuse, lin[0], lin[1], lin[2], 1.f);
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, g_shLocEmission, em[0], em[1], em[2], 0.f);
+            C3D_FVec* lp = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, g_shLocLightPos, 4);
+            C3D_FVec* lc = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, g_shLocLightCol, 4);
+            for (int i = 0; i < 4; i++) {
+                if (i < d.vlCount) {
+                    lp[i] = g_lc[d.vlCand[i]].vpos;
+                    lc[i] = FVec4_New(d.vlCol[i][0], d.vlCol[i][1], d.vlCol[i][2], d.vlCol[i][3] * g_settings.shellSpec);
+                } else {
+                    lp[i] = FVec4_New(0, 0, 0, 1);
+                    lc[i] = FVec4_New(0, 0, 0, 0);
+                }
+            }
+            if (g_ds.lightEnvBound) { C3D_LightEnvBind(nullptr); g_ds.lightEnvBound = false; }
+        } else {
+            setupLightStages(!unshaded, albedo);
+        }
         bindTexture(m);
         if (!d.cached) {
             int cull = 0;
@@ -761,6 +841,7 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
         BufInfo_Init(bi);
         BufInfo_Add(bi, d.verts, sizeof(fmt::Vertex), 3, 0x210);
         C3D_DrawElements(GPU_TRIANGLES, d.surf->idxCount, C3D_UNSIGNED_SHORT, d.surf->indices);
+        if (vtx) C3D_BindProgram(&g_prog);
         {
             double px = d.area * g_targetPix;
             bool litDraw = g_settings.lighting && !(m && (m->flags & MF_UNSHADED));
@@ -1147,6 +1228,24 @@ bool init() {
     g_locUV = shaderInstanceGetUniformLocation(g_prog.vertexShader, "uvXform");
 
     g_locShadow = shaderInstanceGetUniformLocation(g_prog.vertexShader, "shadowMtx");
+    g_shellDvlb = DVLB_ParseFile((u32*)shell_shbin, shell_shbin_size);
+    if (g_shellDvlb) {
+        shaderProgramInit(&g_shellProg);
+        shaderProgramSetVsh(&g_shellProg, &g_shellDvlb->DVLE[0]);
+        shaderInstance_s* si = g_shellProg.vertexShader;
+        g_shLocLightPos = shaderInstanceGetUniformLocation(si, "lightPos");
+        g_shLocLightCol = shaderInstanceGetUniformLocation(si, "lightCol");
+        g_shLocDiffuse = shaderInstanceGetUniformLocation(si, "matDiffuse");
+        g_shLocEmission = shaderInstanceGetUniformLocation(si, "matEmission");
+        // it shares the scene program's projection, model-view and uv registers (set once per eye / per draw)
+        g_shellProgOk = shaderInstanceGetUniformLocation(si, "projection") == g_locProj &&
+                        shaderInstanceGetUniformLocation(si, "modelView") == g_locMV &&
+                        shaderInstanceGetUniformLocation(si, "uvXform") == g_locUV &&
+                        shaderInstanceGetUniformLocation(si, "shadowMtx") == g_locShadow && g_shLocLightPos >= 0;
+#if BR3DS_DEV
+        br::at::log("shell program %s (lightPos %d lightCol %d)", g_shellProgOk ? "ok" : "MISMATCH", g_shLocLightPos, g_shLocLightCol);
+#endif
+    }
     g_shadowDvlb = DVLB_ParseFile((u32*)shadow_shbin, shadow_shbin_size);
     shaderProgramInit(&g_shadowProg);
     shaderProgramSetVsh(&g_shadowProg, &g_shadowDvlb->DVLE[0]);
@@ -1207,7 +1306,27 @@ void exit() {
     gfxExit();
 }
 
-bool loadTextures(const char* dir) {
+// Low memory (an Old 3DS): a mipmapped texture keeps its levels but the first, each one size down. Its first level
+// was the larger part (three quarters of it): the textures take about a quarter of their memory.
+static bool dropFirstLevel(C3D_Tex& t) {
+    if (t.maxLevel < 1 || t.width < 16 || t.height < 16) return false;
+    C3D_Tex n;
+    C3D_TexInitParams p{(u16)(t.width / 2), (u16)(t.height / 2), (u8)(t.maxLevel - 1), t.fmt, GPU_TEX_2D, false};
+    if (!C3D_TexInitWithParams(&n, nullptr, p)) return false;
+    u32 size0 = 0;
+    C3D_TexGetImagePtr(&t, t.data, 0, &size0);
+    // (a texture's size is its first level's: the chain below it follows on)
+    std::memcpy(n.data, (const u8*)t.data + size0, C3D_TexCalcTotalSize(n.size, n.maxLevel));
+    n.param = t.param;
+    n.border = t.border;
+    n.lodBias = t.lodBias;
+    GSPGPU_FlushDataCache(n.data, C3D_TexCalcTotalSize(n.size, n.maxLevel));
+    C3D_TexDelete(&t);
+    t = n;
+    return true;
+}
+
+bool loadTextures(const char* dir, bool lowMemory) {
     char path[256];
     std::snprintf(path, sizeof path, "%s/index.txt", dir);
     FILE* idx = std::fopen(path, "r");
@@ -1215,7 +1334,13 @@ bool loadTextures(const char* dir) {
     int id, w, h, a;
     char fmtName[32], src[512];
     std::vector<int> ids;
-    while (std::fscanf(idx, "%d %d %d %d %31s %511[^\n]", &id, &w, &h, &a, fmtName, src) == 6) ids.push_back(id);
+    std::vector<int> keepSize;   // low memory: textures kept at full size anyway
+    while (std::fscanf(idx, "%d %d %d %d %31s %511[^\n]", &id, &w, &h, &a, fmtName, src) == 6) {
+        ids.push_back(id);
+        // the title logo (thin strokes made for the top screen's 400 x 240: halved they broke into specks) and the
+        // printed release forms (read close up)
+        if (std::strstr(src, "logo1 main buckshot") || std::strstr(src, "release form")) keepSize.push_back(id);
+    }
     std::fclose(idx);
     int maxId = 0;
     for (int i : ids) maxId = std::max(maxId, i);
@@ -1238,6 +1363,7 @@ bool loadTextures(const char* dir) {
         if (t3x) {
             Tex3DS_TextureFree(t3x);
             g_texOk[i] = true;
+            if (lowMemory && std::find(keepSize.begin(), keepSize.end(), i) == keepSize.end()) dropFirstLevel(g_tex[i]);
         }
 #if BR3DS_DEV
         else br::at::log("tex %d failed (%ld bytes, linear free %luK)", i, sz, (unsigned long)(linearSpaceFree() / 1024));
@@ -1246,8 +1372,14 @@ bool loadTextures(const char* dir) {
     return true;
 }
 
+// The slider as frameBegin read it. The system updates the real one at any time, so a second read later in the
+// frame can disagree: with anti-aliasing on, the right eye has no target until frameBegin makes one, and
+// drawing stereo into it then was a data abort.
+static float g_frameSlider = 0.f;
+
 void frameBegin() {
-    ensureTopTargets(slider() > 0.f);
+    g_frameSlider = slider();
+    ensureTopTargets(g_frameSlider > 0.f);
     g_frame++;
     g_stats = Stats{};
     g_stats.gpu[GF_FRAME] = 1;
@@ -1256,6 +1388,106 @@ void frameBegin() {
 
 // The scene (and props) seen from `cam` into `eyes` targets (2 = stereo pair) at `aspect`.
 static int g_isolate = -1;   // renderView: draw only this node's subtree (-1 all)
+
+// A shell (a tray prop, or the ejected / examined shell in the table scene): the lights that reach its centre,
+// for its own vertex program, or summed for the flat draw. It takes no shadow.
+static void shellLight(Draw& d, Scene& sc, const Node& n, const Mat34& world, const Mesh& mesh, uint32_t lm) {
+    d.noShadow = true;
+    // the brass sleeve: the non-plastic surface of a mesh that also holds the plastic (not the separate end disc)
+    bool glossy = d.mat && (d.mat->flags & MF_GLOSSY), plastic = false;
+    for (int k = 0; k < mesh.surfaceCount; k++) {
+        // as drawn: the node's overrides first (the ejected shell takes its brass and plastic from them)
+        int mi = n.matOverride >= 0 ? n.matOverride
+               : (k < (int)n.surfOverride.size() && n.surfOverride[k] >= 0) ? n.surfOverride[k] : sc.surfaces()[mesh.firstSurface + k].material;
+        if (mi >= 0 && (sc.materials()[mi].flags & MF_GLOSSY)) plastic = true;
+    }
+    bool brass = false;
+    for (int k = 0; k < mesh.surfaceCount; k++) {
+        int mi = n.matOverride >= 0 ? n.matOverride
+               : (k < (int)n.surfOverride.size() && n.surfOverride[k] >= 0) ? n.surfOverride[k] : sc.surfaces()[mesh.firstSurface + k].material;
+        if (mi >= 0 && !(sc.materials()[mi].flags & MF_GLOSSY)) brass = true;
+    }
+    // The brass sleeve and the plastic casing coincide where they overlap: on the console the two took turns in
+    // front, and a slightly thinner casing was not enough (the depth buffer cannot part them at the table's
+    // distance). The casing's part inside the sleeve is hidden by it anyway: it is drawn shortened along its long
+    // axis, its end pulled to just inside the sleeve's open edge (its visible length the same), and a little
+    // thinner for the short overlap left. No overlap, so nothing to fight; unlike a depth offset, nothing else
+    // (the tray's lid flipping over them, the end disc) shows through.
+    if (glossy && brass && g_settings.shellCasingShrink < 1.f) {
+        Vec3 ext = mesh.aabbMax - mesh.aabbMin, c = (mesh.aabbMin + mesh.aabbMax) * 0.5f;
+        int axis = ext.x >= ext.y && ext.x >= ext.z ? 0 : ext.y >= ext.z ? 1 : 2;
+        // the casing's and the sleeve's extents along the axis
+        float c0 = 1e9f, c1 = -1e9f, b0 = 1e9f, b1 = -1e9f;
+        for (int k = 0; k < mesh.surfaceCount; k++) {
+            const Surface& sf = sc.surfaces()[mesh.firstSurface + k];
+            int mi = n.matOverride >= 0 ? n.matOverride
+                   : (k < (int)n.surfOverride.size() && n.surfOverride[k] >= 0) ? n.surfOverride[k] : sf.material;
+            bool g = mi >= 0 && (sc.materials()[mi].flags & MF_GLOSSY);
+            float lo = (&sf.aabbMin.x)[axis], hi = (&sf.aabbMax.x)[axis];
+            if (g) { c0 = std::min(c0, lo); c1 = std::max(c1, hi); }
+            else { b0 = std::min(b0, lo); b1 = std::max(b1, hi); }
+        }
+        float s[3] = {g_settings.shellCasingShrink, g_settings.shellCasingShrink, g_settings.shellCasingShrink};
+        float pivot = (&c.x)[axis];
+        s[axis] = 1.f;
+        float len = c1 - c0, lip = (b1 - b0) * 0.08f;   // how far the casing still reaches into the sleeve
+        if (len > 0.f && b1 > b0) {
+            if (b0 <= c0 && b1 > c0 && b1 < c1) {   // the sleeve on the low end: keep the high end, pull the low one
+                s[axis] = (c1 - (b1 - lip)) / len;
+                pivot = c1;
+            } else if (b1 >= c1 && b0 < c1 && b0 > c0) {   // on the high end
+                s[axis] = ((b0 + lip) - c0) / len;
+                pivot = c0;
+            }
+            s[axis] = std::clamp(s[axis], 0.5f, 1.f);
+        }
+        Mat34 S = Mat34::identity();
+        for (int r = 0; r < 3; r++) {
+            float p = r == axis ? pivot : (&c.x)[r];
+            S.m[r][r] = s[r];
+            S.m[r][3] = p * (1.f - s[r]);
+        }
+        d.world = world * S;
+    }
+    if (g_settings.shellLight == 2 && g_shellProgOk) {
+        // the four lights reaching the shell's centre most
+        d.vtxLit = true;
+        Vec3 c = world.xform((mesh.aabbMin + mesh.aabbMax) * 0.5f);
+        for (int k = 0; k < g_lcCount; k++) {
+            if (!((lm >> k) & 1)) continue;
+            const LCand& l = g_lc[k];
+            float dist = length(l.wpos - c);
+            if (dist >= l.range) continue;
+            g_lutDecay = l.atten;
+            float f = lutFunc(dist, l.range, l.lutE);
+            float w = std::max(l.cr, std::max(l.cg, l.cb)) * f;
+            if (w <= 0.f) continue;
+            int at = d.vlCount < 4 ? d.vlCount++ : 3;
+            if (at == 3 && d.vlCount == 4 && w <= d.vlCol[3][3]) continue;
+            while (at > 0 && d.vlCol[at - 1][3] < w) {
+                d.vlCand[at] = d.vlCand[at - 1];
+                std::memcpy(d.vlCol[at], d.vlCol[at - 1], sizeof d.vlCol[0]);
+                at--;
+            }
+            d.vlCand[at] = k;
+            d.vlCol[at][0] = l.cr * f; d.vlCol[at][1] = l.cg * f; d.vlCol[at][2] = l.cb * f; d.vlCol[at][3] = w;
+        }
+    } else if (g_settings.shellLight >= 1) {   // flat (also if the shell program is missing)
+        d.cpuLit = true;
+        Vec3 c = world.xform((mesh.aabbMin + mesh.aabbMax) * 0.5f);
+        for (int k = 0; k < g_lcCount; k++) {
+            if (!((lm >> k) & 1)) continue;
+            const LCand& l = g_lc[k];
+            float dist = length(l.wpos - c);
+            if (dist >= l.range) continue;
+            g_lutDecay = l.atten;
+            // a round shell: the side facing the light at full, the rest falling off; on average
+            // about half the light a surface facing it would take
+            float f = lutFunc(dist, l.range, l.lutE) * g_settings.cpuLitFacing;
+            d.cpuLight[0] += l.cr * f; d.cpuLight[1] += l.cg * f; d.cpuLight[2] += l.cb * f;
+        }
+    }
+}
 
 static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* const* tgts, int eyes, float aspect, float sl,
                         bool stats) {
@@ -1285,10 +1517,6 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
             int a = i;
             while (a >= 0 && a != g_isolate) a = scene.node(a).parent;
             if (a < 0) continue;
-        } else if (g_settings.devIsolate[0] >= 0) {
-            int a = i;
-            while (a >= 0 && a != g_settings.devIsolate[0] && a != g_settings.devIsolate[1]) a = scene.node(a).parent;
-            if (a < 0) continue;
         }
         if (!(n.layers & cam.cullMask)) continue;
         bool skinned = n.skin >= 0 && n.skeletonNode >= 0;
@@ -1315,12 +1543,13 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
             if (m && (m->flags & MF_SHADER)) continue;
             const fmt::Vertex* verts = skinned ? skinMap[i][s].verts : surf.verts;
             Draw d{&n, &surf, m, verts, world, depth, lm, under};
+            if (n.shellLit && !skinned) shellLight(d, scene, n, world, mesh, lm);
             d.area = screenFraction(vm, mesh.aabbMin, mesh.aabbMax, tanX / 1.1f, tanY / 1.1f, cam.znear);
             bool alpha = (m && (m->flags & (MF_ALPHA | MF_ADD | MF_ALPHA_HASH))) || n.transparency > 0.001f || (m && m->albedo.w < 0.999f && (m->flags & MF_ALPHA));
             (alpha ? g_alpha : g_opaque).push_back(d);
         }
     }
-    if (g_props && g_settings.devIsolate[0] < 0) {
+    if (g_props) {
         for (const Prop& p : *g_props) {
             if (!p.visible || !p.scene) continue;
             SceneCache& pc = cacheFor(*p.scene);
@@ -1340,6 +1569,7 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
                     if (m && (m->flags & MF_SHADER)) continue;
                     Draw d{&n, &surf, m, surf.verts, world, depth, lm, false};
                     d.noShadow = !p.receiveShadow;
+                    if (!p.receiveShadow) shellLight(d, *p.scene, n, world, mesh, lm);
                     d.area = screenFraction(vm, mesh.aabbMin, mesh.aabbMax, tanX / 1.1f, tanY / 1.1f, cam.znear);
                     bool alpha = (m && (m->flags & (MF_ALPHA | MF_ADD | MF_ALPHA_HASH))) || n.transparency > 0.001f;
                     (alpha ? g_alpha : g_opaque).push_back(d);
@@ -1517,8 +1747,8 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
 }
 
 void drawTop(Scene& scene, const CameraView& cam) {
-    float sl = slider();
-    int eyes = sl > 0.0f ? 2 : 1;
+    float sl = g_frameSlider;
+    int eyes = sl > 0.0f && g_top[1] ? 2 : 1;
     g_lastEyes = eyes;
     g_lastCam = cam;
     drawSceneTo(scene, cam, g_top, eyes, C3D_AspectRatioTop, sl, true);
