@@ -1141,7 +1141,7 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
     const float dk = 256.f / 393.f, dx = 32.f, dy = 4.f;   // the deck image's scale and place
     auto rectOf = [&](int i) -> Rect {
         switch (m.screen) {
-        case 2: return {110.f, 200.f, 100.f, 30.f};
+        case 2: return {110.f, 192.f, 100.f, 30.f};
         case 3:
             if (i == 0) return {dx + 322 * dk, dy + 47 * dk, 60 * dk, 40 * dk};    // +
             if (i == 1) return {dx + 322 * dk, dy + 95 * dk, 60 * dk, 38 * dk};    // -
@@ -1234,6 +1234,13 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
     if (resetDone_ > 0.f) resetDone_ -= dt;
 
     (void)bgCam;
+    // the credits' clock (from when the screen opened) and their backdrop: to black over 1.7 s, back at 65.6 -> 70 s
+    static int credLast = -1;
+    static float credStart = 0.f;
+    if (m.screen == 2 && credLast != 2) credStart = t_;
+    credLast = m.screen;
+    const float credT = std::fmod(t_ - credStart, 70.f);
+    const float credBackdrop = credT < 1.7f ? credT / 1.7f : credT < 65.6f ? 1.f : 1.f - (credT - 65.6f) / 4.4f;
     bool bgOk = bg && titleBg_ && bgBlack < 0.999f;
     C2D_TextBufClear(buf_);
     C2D_TargetClear(gfx::bottomTarget(), rgba(0, 0, 0));
@@ -1243,6 +1250,7 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
         C2D_Image img{&tex_, &sub_};
         C2D_ImageTint tint;
         float dim = std::max(bgBlack, m.screen == 0 ? 0.35f : m.screen >= 3 ? 0.8f : 0.7f);
+        if (m.screen == 2) dim = std::max(dim, credBackdrop);
         C2D_PlainImageTint(&tint, rgba(0, 0, 0, 255), dim);
         C2D_DrawImageAt(img, 0, 0, 0.1f, &tint, 320.f / 512.f, 240.f / 256.f);
         C2D_DrawRectSolid(0, 0, 0.11f, 1, 1, 0);   // back to plain colour mode before the glyphs
@@ -1257,15 +1265,24 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
     };
     if (f > 0.f) {
         if (m.screen == 2) {
-            float y = 14.f;
+            // "show credits": the list rises from below the screen to past its top over 70 s, looping (the
+            // original's 580 -> -1378 on its 540-line screen)
+            float content = 0.f;
+            for (const auto& line : credits) content += line.empty() ? 6.f : 13.f;
+            float y = 248.f + (-content - 248.f) * (credT / 70.f);
             for (const auto& line : credits) {
-                if (y > 190.f) break;
-                if (line.size() > 48) continue;
-                C2D_Text ct;   // plain (no halo): the credits are many glyphs
-                C2D_TextFontParse(&ct, receipt_, buf_, line.c_str());
-                C2D_TextOptimize(&ct);
-                C2D_DrawText(&ct, C2D_WithColor | C2D_AlignCenter, 160, y, 0.6f, 0.5f, 0.5f, withAlpha(rgba(220, 220, 220), f));
-                y += line.empty() ? 6.f : 13.f;
+                float h = line.empty() ? 6.f : 13.f;
+                if (y > -h && y < 240.f && !line.empty()) {
+                    C2D_Text ct;   // plain (no halo): the credits are many glyphs
+                    C2D_TextFontParse(&ct, receipt_, buf_, line.c_str());
+                    C2D_TextOptimize(&ct);
+                    float w = 0.f;
+                    C2D_TextGetDimensions(&ct, 0.5f, 0.5f, &w, nullptr);
+                    float k = w > 304.f ? 304.f / w : 1.f;   // a long line shrunk to the screen's width
+                    C2D_DrawText(&ct, C2D_WithColor | C2D_AlignCenter, 160, y + (1.f - k) * 6.f, 0.6f, 0.5f * k, 0.5f * k,
+                                 withAlpha(rgba(220, 220, 220), f));
+                }
+                y += h;
             }
         }
         if (m.screen == 3) {
@@ -1314,7 +1331,16 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
                 const char* label = items[i];
                 if (m.screen == 1 && i == 2) label = resetArmed_ ? "ARE YOU SURE?" : resetDone_ > 0.f ? "PROGRESS RESET" : label;
                 drawText(receipt_, label, r.x + r.w * 0.5f, r.y + (std::strlen(label) > 12 ? 7 : 4), std::strlen(label) > 12 ? 0.72f : 0.95f, withAlpha(white, f * (on ? 1.f : 0.55f)), 1);
-                if (on) drawFrame({r.x + 30, r.y - 2, r.w - 60, r.h + 2}, withAlpha(white, f * 0.9f), t_);
+                if (on) {
+                    // the frame around the label itself, 28 px clear each side (a fixed inset left a short
+                    // button's frame narrower than its word)
+                    C2D_Text lt;
+                    C2D_TextFontParse(&lt, receipt_, buf_, label);
+                    float lw = 0.f, sc = std::strlen(label) > 12 ? 0.72f : 0.95f;
+                    C2D_TextGetDimensions(&lt, sc, sc, &lw, nullptr);
+                    float fw = std::min(r.w + 24.f, std::max(r.w - 60.f, lw + 56.f));
+                    drawFrame({r.x + (r.w - fw) * 0.5f, r.y - 2, fw, r.h + 2}, withAlpha(white, f * 0.9f), t_);
+                }
             }
         }
     }

@@ -414,6 +414,11 @@ private:
     int pCuffBar_ = -1;
     int nHandL_ = -1, nHandR_ = -1, nCuffBar_ = -1, nExamine_ = -1, nEjectMesh_[2] = {-1, -1};
     int nShellParent_ = -1, nItemParent_ = -1, nViewblocker_ = -1;
+    // "clear items": SetupItemClear puts each item under the compartment it sits on, which drops into the table
+    // with it; the compartments' world at the start, to carry the items by how far each has moved since
+    int nComp_[4] = {-1, -1, -1, -1};
+    Mat34 compStart_[4];
+    bool clearRide_ = false, compStartPending_ = false;
     int nHealth_[2][7];
     int nGrid_[2][kGridSlots];
     float stealTimer_ = 0.f;

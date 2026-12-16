@@ -408,6 +408,8 @@ bool Flow::init(Scene& table, const char* romfsDir) {
         if (segmentMat_ < 0 && sn.mesh >= 0) segmentMat_ = table.surfaces()[table.meshes()[sn.mesh].firstSurface].material;
     }
     nItemParent_ = table.find(layout_.itemParent);
+    for (int c = 0; c < 4; c++)
+        nComp_[c] = table.find("tabletop parent/main tabletop/compartments parent/compartment " + std::to_string(c + 1));
     for (int s = 0; s < 2; s++)
         for (int i = 0; i < kGridSlots; i++) nGrid_[s][i] = table.find(layout_.grid[s][i]);
 
@@ -662,7 +664,7 @@ void Flow::resetTable() {
     itemsHidden_ = true;
     // grabFreeze_ too: a death while the dealer was using an item left it set, and the table kept drawing his
     // inventory from before the death (last life's items over the new batch)
-    clearItems_ = freezeItems_ = grabFreeze_ = false;
+    clearItems_ = freezeItems_ = grabFreeze_ = clearRide_ = compStartPending_ = false;
     for (auto& side : hover_) for (float& h : side) h = 0.f;
     move_.on = false;
     lift_.on = false;
@@ -712,9 +714,12 @@ void Flow::itemIntro() {
     seq_.call([this, first] { camGo(first ? "enemy" : "home"); });
     if (clearItems_) {
         seq_.wait(0.8f);
-        seq_.call([this] { play(pCompartments_, "clear items"); });
+        seq_.call([this] {
+            play(pCompartments_, "clear items");
+            compStartPending_ = true;   // taken once its first frame has posed the compartments (Flow::update)
+        });
         seq_.wait(1.4f);
-        seq_.call([this] { freezeItems_ = false; syncItemProps(); });
+        seq_.call([this] { clearRide_ = compStartPending_ = false; freezeItems_ = false; syncItemProps(); });
         clearItems_ = false;
     }
     seq_.wait(0.8f);
@@ -1250,7 +1255,15 @@ void Flow::syncItemProps() {
             Item it = inv.slots[i].item;
             if (it == Item::None || !itemScene_[(int)it]) continue;
             if (s == 0 && move_.on && move_.slot == i) continue;   // still travelling to its slot
-            props_.push_back({itemScene_[(int)it], gridWorld(s, i, it) * liftFix(s, it, hover_[s][i]), true});
+            Mat34 w = gridWorld(s, i, it);
+            if (clearRide_ && freezeItems_) {
+                // the compartment under it (SetupItemClear: by the sign of its x and z under the intake parent)
+                int g = nGrid_[s][i];
+                Vec3 lp = g >= 0 ? table_->node(g).pos + layout_.items[s][(int)it].offsetPos : Vec3{};
+                int c = lp.x < 0.f ? (lp.z > 0.f ? 0 : 1) : (lp.z > 0.f ? 2 : 3);
+                if (nComp_[c] >= 0) w = table_->node(nComp_[c]).world * inverse(compStart_[c]) * w;
+            }
+            props_.push_back({itemScene_[(int)it], w * liftFix(s, it, hover_[s][i]), true});
         }
     }
     if (lift_.on && itemScene_[(int)lift_.it]) {
@@ -1376,7 +1389,7 @@ void Flow::onMethod(const MethodCall& c) {
     } else if (m == "HideText") {
         hush();
     } else if (m == "ClearAllItems") {
-        freezeItems_ = false;
+        clearRide_ = freezeItems_ = false;
         syncItemProps();
     } else if (m == "HideSegment") {
         segmentTarget_ = 0.f;
@@ -1446,6 +1459,12 @@ void Flow::begin(Mode mode, uint32_t seed) {
         setNodeVisible("player vehicle parent", false);
         setNodeVisible("briefcase machine parent", false);
         setNodeVisible("briefcase machine eyes", false);
+        // and its loops: the car's camera loop kept keying the Camera node, so the bathroom intro after it was
+        // seen from the empty street (a blank screen behind the pills choice)
+        for (const char* pl : {"player vehicle parent/animator_camera in car", "player vehicle parent/animator_street lights",
+                               "player vehicle backdrop parent/animator_vehicle backdrop",
+                               "standalone managers/ending manager/animator_camera briefcase pan"})
+            table_->stop(table_->player(pl));
     }
     ending_ = endDone_ = endWaitKey_ = carScene_ = false;
     finalShotFired_ = false;
@@ -1571,7 +1590,11 @@ void Flow::selectPill(bool yes) {
         ppFrom_ = 0.01f / 1.49f; ppTo_ = 1.f; ppT_ = 0.f;
     });
     seq_.wait(0.6f);
-    seq_.call([this] { doorCursor_ = 0; prompt_ = Prompt::Door; });
+    seq_.call([this, yes] {
+        doorCursor_ = 0;
+        prompt_ = Prompt::Door;
+        if (!yes) play(pPillFlicker_, "flicker pill");   // SelectedPill(false): the bottle flickers again
+    });
 }
 
 // The pill choice on the top screen (Camera/dialogue UI/pills choice, fake receipt 71 px, white): CONSUME PILLS?,
@@ -3228,6 +3251,12 @@ void Flow::update(float dt, const Input& inRaw) {
         setSegmentAlpha(a);
     }
     table_->update(dt);
+    if (compStartPending_) {
+        compStartPending_ = false;
+        for (int c = 0; c < 4; c++) if (nComp_[c] >= 0) compStart_[c] = table_->node(nComp_[c]).world;
+        clearRide_ = freezeItems_;
+    }
+    if (clearRide_) syncItemProps();   // the items riding the compartments down
     // shells and items sit on table nodes that move: keep their transforms in step
     syncItemProps();
     if (!shellOrder_.empty()) placeShellProps();
@@ -3373,7 +3402,7 @@ void Flow::beginEndingScene() {
         endLine_[6] = p == std::string::npos ? fmt : fmt.substr(0, p) + name_ + fmt.substr(p + 2);
         for (char& c : endLine_[6]) c = (char)std::toupper((unsigned char)c);
     });
-    seq_.wait(1.2f);
+    seq_.wait(1.2f - 0.1f);   // BeginEnding: 1.2 s from the snap (SetupEnding's 0.1 s runs beside it, not before it)
     seq_.call([this] { endFade(1.f, 0.f, 6.f); });
     seq_.wait(6.f);
     seq_.call([this] { endT_ = 0.f; typeT_ = 0.f; typed_ = 0; });   // the wobble starts with the text

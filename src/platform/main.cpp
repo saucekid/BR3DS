@@ -266,6 +266,7 @@ int main(int argc, char** argv) {
     // buttons on the bottom. MenuManager.Intro: the splash after 0.5 s with the music; Start: the lights
     // die over 4 s ("snap") with the start sound, then the table.
 title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.tscn)
+    devQuick = false;   // the dev shortcut is for one start: left set, every later START skipped the intro too
     Scene menu;
     bool menuOk = menu.load("romfs:/scenes/menu.bsc", &err);
     if (menuOk) {
