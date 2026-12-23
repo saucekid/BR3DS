@@ -1,4 +1,6 @@
 #include "gfx/renderer3d.h"
+
+#include "engine/busy.h"
 #ifdef BR3DS_DEV
 #include "platform/autotest.h"
 #endif
@@ -40,9 +42,24 @@ constexpr u32 kDisplayTransferFlags =
 
 constexpr int kLightSlots = 8;
 
+// A render target's depth format, or none. citro3d's C3D_DEPTHTYPE is a union of an int (negative: no depth) and the
+// one-byte GPU_DEPTHBUF, and its enum constructor sets only that byte: the other three kept whatever the register held,
+// and when that read negative the target silently came without a depth buffer (the anti-aliased top screen lost the
+// table, the gun and the dealer, drawn over by what lies behind). Every byte is set here.
+C3D_DEPTHTYPE depthType(GPU_DEPTHBUF fmt) {
+    int v = (int)fmt;
+    C3D_DEPTHTYPE t(-1);
+    static_assert(sizeof t == sizeof v);
+    std::memcpy((void*)&t, &v, sizeof v);
+    return t;
+}
+const C3D_DEPTHTYPE kNoDepth(-1);   // an int: (GPU_DEPTHBUF)-1 is the byte 255, a depth buffer after all
+
 DVLB_s* g_dvlb = nullptr;
 shaderProgram_s g_prog;
-int g_locProj, g_locMV, g_locUV, g_locShadow;
+int g_locProj, g_locMV, g_locUV, g_locShadow, g_locColour;
+float g_bakedFlicker = 1.f;
+Vec3 g_bakedDir, g_bakedMoon, g_bakedLamp, g_bakedLampCol;   // setBakedLights
 // the shells' own program: lit per vertex (shell.v.pica), not by the fragment lighting
 DVLB_s* g_shellDvlb = nullptr;
 shaderProgram_s g_shellProg;
@@ -125,6 +142,7 @@ inline u32 rgba(float r, float g, float b, float a) { return ((u32)u8c(a) << 24)
 struct EnvKey { float m = -1, o = -1, r = -1, g = -1, b = -1; };
 EnvKey g_envKey;
 int g_stage01 = -1;        // 0 lit, 1 unshaded
+bool g_dimTable = false;   // the multiplayer room is being drawn
 u32 g_stage0Const = 0, g_stage1Const = 0;
 
 void setupGradingStages(float b, float c, float sat, bool grade) {
@@ -166,8 +184,47 @@ void setupGradingStages(float b, float c, float sat, bool grade) {
     C3D_TexEnvBufUpdate(C3D_RGB, 0);
 }
 
+float g_gradeB = 1, g_gradeC = 1;
+bool g_gradeOn = false;
+
+// Light worked out at pack time: x = T * T * vertex colour * k, into the same curve. k 0: the texture as it is.
+void setupBakedStages(float k, float alpha) {
+    const int mode = k <= 0.f ? 3 : k < 2.f ? 4 : k < 8.f ? 5 : 6;
+    const u32 c0 = rgba(1, 1, 1, alpha);
+    if (mode == g_stage01) {
+        if (c0 != g_stage0Const) { C3D_TexEnvColor(C3D_GetTexEnv(0), c0); g_stage0Const = c0; }
+        return;
+    }
+    C3D_TexEnv* e = C3D_GetTexEnv(0);
+    C3D_TexEnvInit(e);
+    C3D_TexEnvSrc(e, C3D_RGB, GPU_TEXTURE1, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(e, C3D_RGB, mode == 3 ? GPU_REPLACE : GPU_MODULATE);
+    if (mode >= 5) C3D_TexEnvScale(e, C3D_RGB, GPU_TEVSCALE_4);
+    C3D_TexEnvSrc(e, C3D_Alpha, GPU_TEXTURE1, GPU_CONSTANT, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(e, C3D_Alpha, GPU_MODULATE);
+    C3D_TexEnvColor(e, c0);
+    e = C3D_GetTexEnv(1);
+    C3D_TexEnvInit(e);
+    C3D_TexEnvSrc(e, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(e, C3D_RGB, mode == 3 ? GPU_REPLACE : GPU_MODULATE);
+    if (mode == 6) C3D_TexEnvScale(e, C3D_RGB, GPU_TEVSCALE_4);
+    C3D_TexEnvSrc(e, C3D_Alpha, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+    C3D_TexEnvFunc(e, C3D_Alpha, GPU_REPLACE);
+    if (mode == 3) for (int i = 2; i < 5; i++) {
+        e = C3D_GetTexEnv(i);
+        C3D_TexEnvInit(e);
+        C3D_TexEnvSrc(e, C3D_Both, GPU_PREVIOUS, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+        C3D_TexEnvFunc(e, C3D_Both, GPU_REPLACE);
+    }
+    g_stage01 = mode;
+    g_stage0Const = c0;
+}
+
 void setupLightStages(bool lit, const Color& albedo) {
-    int mode = lit ? 0 : 1;
+    // The multiplayer room is dim: there the light multiplies the texture before it is squared. Squared first, a dark
+    // texture is down to a few of the combiner's 256 steps, and each channel's rounding came out as coloured patches.
+    const bool dim = lit && g_dimTable;
+    int mode = dim ? 2 : lit ? 0 : 1;
     u32 c0 = rgba(1, 1, 1, albedo.w);
     u32 c1 = lit ? 0xFFFFFFFF : rgba(toLinear(albedo.x), toLinear(albedo.y), toLinear(albedo.z), 1);
     if (mode != g_stage01) {
@@ -180,7 +237,12 @@ void setupLightStages(bool lit, const Color& albedo) {
         C3D_TexEnvColor(e, c0);
         C3D_TexEnv* e1 = C3D_GetTexEnv(1);
         C3D_TexEnvInit(e1);
-        if (lit) {
+        if (dim) {
+            C3D_TexEnvSrc(e, C3D_RGB, GPU_TEXTURE1, GPU_FRAGMENT_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+            C3D_TexEnvScale(e, C3D_RGB, GPU_TEVSCALE_4);
+            C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_TEXTURE1, GPU_FRAGMENT_SECONDARY_COLOR);
+            C3D_TexEnvFunc(e1, C3D_RGB, GPU_MULTIPLY_ADD);
+        } else if (lit) {
             // texture x lit colour, plus the specular (the secondary colour: zero unless MF_SPECULAR), x4
             C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_FRAGMENT_PRIMARY_COLOR, GPU_FRAGMENT_SECONDARY_COLOR);
             C3D_TexEnvFunc(e1, C3D_RGB, GPU_MULTIPLY_ADD);
@@ -272,15 +334,19 @@ std::vector<Draw> g_opaque, g_alpha;
 static C3D_LightLut g_specLut;
 static bool g_specOn = false;
 static const std::vector<Puff>* g_puffs = nullptr;
-static int g_puffMesh = -1;
+static int g_puffMeshes[3] = {-1, -1, -1};
 static std::vector<Material> g_puffMats;
 static Node g_puffNode;
 constexpr float kUnderTable = 0.5f;   // light inside the open table, matched by eye to the original   // light reaching below the table top (matched to the original's dark cavities)   // per light slot: shadowed in general / casts at all (renderTop)
+bool g_tableFound = false, g_tableGiven = false;   // given: by setTable, for the multiplayer table
+const Scene* g_tableScene = nullptr;   // the scene the table was found in (the title menu has none)
 const std::vector<Prop>* g_props = nullptr;
 int g_lastEyes = 1;
+int g_topWiped = -1;   // the frame that last cleared the top screen
 
 // Frustum test of a world-space AABB (from a local AABB + matrix) in view space.
 // How far glowing display colours are mixed toward white (matched by eye to the original's counter).
+constexpr float kMint[3] = {.497f, .533f, .516f};   // the multiplayer table's green lights: on screen the single-player counter's 220, 252, 236
 constexpr float kPhosphorWhite = 0.51f;
 
 bool visibleAABB(const Mat34& viewModel, const Vec3& lo, const Vec3& hi, float tanY, float tanX, float znear, float zfar, float& depthOut) {
@@ -337,6 +403,7 @@ void skinNode(const Scene& scene, const Node& n, std::vector<SkinBuf>& bufs) {
             std::memcpy(sb.verts, surf.verts, sizeof(fmt::Vertex) * surf.vtxCount);
             continue;
         }
+        const bool baked = surf.material >= 0 && (scene.materials()[surf.material].flags & MF_BAKED);
         for (int v = 0; v < surf.vtxCount; v++) {
             const fmt::Vertex& src = surf.verts[v];
             const uint8_t* bi = surf.skinBones + v * 4;
@@ -354,6 +421,14 @@ void skinNode(const Scene& scene, const Node& n, std::vector<SkinBuf>& bufs) {
             fmt::Vertex& dst = sb.verts[v];
             dst.pos[0] = op.x; dst.pos[1] = op.y; dst.pos[2] = op.z;
             Vec3 nz = normalize(on) * 127.f;
+            if (baked) {   // the light on it instead, as the corners of what stands still carry it
+                const Vec3 w = normalize(sk.world.basis(on));
+                Vec3 to = g_bakedLamp - sk.world.xform(op);
+                const float d = std::max(.01f, length(to)), a = std::max(0.f, -dot(w, g_bakedDir)), b = std::max(0.f, dot(w, to) / d) / d;
+                Vec3 c = g_bakedMoon * a + g_bakedLampCol * (b * g_bakedFlicker);
+                const float grey = (c.x + c.y + c.z) / 3.f;
+                for (int k = 0; k < 3; k++) nz[k] = clampf(grey + (c[k] - grey) * .3f, 0.f, 1.f) * 254.f - 127.f;
+            }
             dst.nrm[0] = (int8_t)nz.x; dst.nrm[1] = (int8_t)nz.y; dst.nrm[2] = (int8_t)nz.z; dst.nrm[3] = 0;
             dst.uv[0] = src.uv[0]; dst.uv[1] = src.uv[1];
         }
@@ -408,7 +483,10 @@ float g_focusDist = 4.f;
 float g_boost = 1.f;   // a scene brightness multiplier (adrenaline), stepped so the light LUTs rebuild rarely
 constexpr int kMaxCands = 24;
 struct LCand {
-    int node;
+    int node;            // in its scene; a prop's own light: a number of its own (propLightId)
+    const Node* n;
+    Mat34 world;
+    float peak;
     float lutE, range, atten;
     float cr, cg, cb;
     C3D_FVec vpos;
@@ -421,30 +499,38 @@ static LCand g_lc[kMaxCands];
 static int g_lcCount = 0;
 static int g_slotCand[kLightSlots];   // the candidate bound in each slot this frame (-1: stale)
 
+// A number for a prop's light that stays the same from frame to frame (its falloff table is kept under it).
+int propLightId(const Scene* s, int node) {
+    static std::vector<const Scene*> known;
+    size_t k = std::find(known.begin(), known.end(), s) - known.begin();
+    if (k == known.size()) known.push_back(s);
+    return 0x10000 * (int)(k + 1) + node;
+}
 void assignLights(Scene& scene, SceneCache& cache, const CameraView& cam, const Mat34& view) {
     Vec3 eye = cam.world.origin();
     Vec3 fwd = normalize(cam.world.basis({0, 0, -1}));
     // what of the view a light reaches: the share of the line of sight (eye to 5x the focus distance) in range
     float L = g_focusDist * 5.f;
     g_lcCount = 0;
-    for (int i : cache.lightNodes) {
-        const Node& n = scene.node(i);
-        if (!n.visibleInTree || n.lightEnergy <= 0.0001f) continue;
-        float& peak = cache.peak[i];
+    auto offer = [&](int id, const Node& n, const Mat34& world, float& peak) {
+        if (!n.visibleInTree || n.lightEnergy <= 0.0001f) return;
         // a light that grows past its peak (the muzzle flash ramping up) gets headroom, so a ramp costs a few
         // LUT rebuilds rather than one a frame; steady lights keep their exact peak
         if (n.lightEnergy > peak) peak = peak <= 0.f ? n.lightEnergy : n.lightEnergy * 2.f;
-        Vec3 p = n.world.origin();
+        Vec3 p = world.origin();
         float tc = dot(p - eye, fwd);
         float d2 = std::max(0.f, dot(p - eye, p - eye) - tc * tc);
         float R = n.lightRange;
-        if (d2 >= R * R) continue;
+        if (d2 >= R * R) return;
         float h = std::sqrt(R * R - d2);
         float cover = (std::min(L, tc + h) - std::max(0.f, tc - h)) / L;
-        if (cover <= 0.f) continue;
+        if (cover <= 0.f) return;
         float score = peak * cover;
         LCand c;
-        c.node = i;
+        c.node = id;
+        c.n = &n;
+        c.world = world;
+        c.peak = peak;
         c.score = score;
         if (g_lcCount < kMaxCands) g_lc[g_lcCount++] = c;
         else {
@@ -452,13 +538,23 @@ void assignLights(Scene& scene, SceneCache& cache, const CameraView& cam, const 
             for (int k = 1; k < kMaxCands; k++) if (g_lc[k].score < g_lc[w].score) w = k;
             if (score > g_lc[w].score) g_lc[w] = c;
         }
+    };
+    for (int i : cache.lightNodes) offer(i, scene.node(i), scene.node(i).world, cache.peak[i]);
+    // the lights a prop carries (a held item's back light, the muzzle's); only the table's props have any
+    if (g_props && g_tableGiven && g_tableScene == &scene) for (const Prop& p : *g_props) {
+        if (!p.visible || !p.scene) continue;
+        SceneCache& pc = cacheFor(*p.scene);
+        for (int i : pc.lightNodes) {
+            const Node& n = p.scene->node(i);
+            if (n.visibleInTree && n.lightEnergy > 0.0001f) offer(propLightId(p.scene, i), n, p.world * n.world, pc.peak[i]);
+        }
     }
     std::sort(g_lc, g_lc + g_lcCount, [](const LCand& a, const LCand& b) { return a.score > b.score; });
     g_stats.lights = g_lcCount;
     for (int k = 0; k < g_lcCount; k++) {
         LCand& c = g_lc[k];
-        const Node& n = scene.node(c.node);
-        float peak = cache.peak[c.node];
+        const Node& n = *c.n;
+        const float peak = c.peak;
         c.lutE = peak * g_settings.exposure * g_boost;
         c.range = n.lightRange;
         c.atten = n.lightAtten;
@@ -471,7 +567,7 @@ void assignLights(Scene& scene, SceneCache& cache, const CameraView& cam, const 
             cr = mean + (cr - mean) * sat; cg = mean + (cg - mean) * sat; cb = mean + (cb - mean) * sat;
         }
         c.cr = cr * kk; c.cg = cg * kk; c.cb = cb * kk;
-        c.wpos = n.world.origin();
+        c.wpos = c.world.origin();
         Vec3 vp = view.xform(c.wpos);
         c.vpos = FVec4_New(vp.x, vp.y, vp.z, 1.f);
         c.cull = n.cullMask;
@@ -583,6 +679,7 @@ struct DrawState {
     bool matUnder = false;
     int shadowMode = -1;   // the light environment's shadow mode (-1 unknown)
     float uv[4] = {-1, -1, -1, -1};
+    float colour[1] = {-1};   // vtxColour.x (-1 unknown)
     bool lightEnvBound = false;
 };
 DrawState g_ds;
@@ -650,6 +747,7 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
         if (d.node->tint != 1.f) { albedo.x *= d.node->tint; albedo.y *= d.node->tint; albedo.z *= d.node->tint; }
         // under the table: the original's lamps each shadow from their own angle, so little reaches down there
         if (d.under && !unshaded) { albedo.x *= kUnderTable; albedo.y *= kUnderTable; albedo.z *= kUnderTable; }
+        const bool baked = m && (m->flags & MF_BAKED);
         bool vtx = d.vtxLit && !unshaded && !g_settings.debugLight;
         if (vtx) unshaded = true;
         if (d.cpuLit && !unshaded && !g_settings.debugLight) {
@@ -716,9 +814,15 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
             if (glow) {
                 // the original's glow and tonemapping wash the pure emission colour toward white
                 const float w = kPhosphorWhite;
-                albedo = {std::min(1.f, m->emission.x * m->emissionEnergy) * (1 - w) + w,
-                          std::min(1.f, m->emission.y * m->emissionEnergy) * (1 - w) + w,
-                          std::min(1.f, m->emission.z * m->emissionEnergy) * (1 - w) + w, albedo.w};
+                float e[3] = {m->emission.x, m->emission.y, m->emission.z};
+                if (g_dimTable) {   // this room's picture keeps 0.3 of its colour (as its textures: pack_table.py, tex_sat)
+                    const float grey = (e[0] + e[1] + e[2]) / 3.f;
+                    for (float& c : e) c = grey + (c - grey) * .3f;
+                }
+                const bool green = m->emission.y > m->emission.x && m->emission.y > m->emission.z;
+                for (float& c : e) c = std::min(1.f, c * m->emissionEnergy) * (1 - w) + w;
+                if (g_dimTable && green) { e[0] = kMint[0]; e[1] = kMint[1]; e[2] = kMint[2]; }
+                albedo = {e[0], e[1], e[2], albedo.w};
             } else if (m && (m->flags & MF_EMISSION)) {
                 albedo.x = std::max(albedo.x, m->emission.x * m->emissionEnergy);
                 albedo.y = std::max(albedo.y, m->emission.y * m->emissionEnergy);
@@ -771,8 +875,21 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
                 }
             }
             if (g_ds.lightEnvBound) { C3D_LightEnvBind(nullptr); g_ds.lightEnvBound = false; }
+        } else if (baked) {
+            const float k = m->emissionEnergy;
+            setupBakedStages(k, albedo.w);
+            const float t = d.node->tint * (k >= 16.f ? 1.f : k >= 4.f ? k / 4.f : 1.f);
+            if (g_ds.colour[0] != t / 254.f) {
+                g_ds.colour[0] = t / 254.f;
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, g_locColour, t / 254.f, t * .5f, (g_bakedFlicker - 1.f) / 127.f, 0.f);
+            }
         } else {
+            setupGradingStages(g_gradeB, g_gradeC, 1.f, g_gradeOn);
             setupLightStages(!unshaded, albedo);
+        }
+        if (!vtx && !baked && g_ds.colour[0] != 0.f) {
+            g_ds.colour[0] = 0.f;
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, g_locColour, 0.f, 1.f, 0.f, 0.f);
         }
         bindTexture(m);
         if (!d.cached) {
@@ -804,7 +921,9 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
         }
         const int cull = d.cull;
         if (cull != g_ds.cull) {
-            C3D_CullFace(cull == 0 ? GPU_CULL_NONE : cull == 2 ? GPU_CULL_FRONT_CCW : GPU_CULL_BACK_CCW);
+            // Godot's front faces wind clockwise: "front" for the PICA is the counter-clockwise side, so its names are
+            // the other way round (BACK_CCW threw away the very side to be seen: the table's health symbols)
+            C3D_CullFace(cull == 0 ? GPU_CULL_NONE : cull == 2 ? GPU_CULL_BACK_CCW : GPU_CULL_FRONT_CCW);
             g_ds.cull = cull;
         }
         int blend = !alpha ? 0 : (m && (m->flags & MF_ADD)) ? 2 : 1;
@@ -841,7 +960,7 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
         BufInfo_Init(bi);
         BufInfo_Add(bi, d.verts, sizeof(fmt::Vertex), 3, 0x210);
         C3D_DrawElements(GPU_TRIANGLES, d.surf->idxCount, C3D_UNSIGNED_SHORT, d.surf->indices);
-        if (vtx) C3D_BindProgram(&g_prog);
+        if (vtx) { C3D_BindProgram(&g_prog); g_ds.colour[0] = -1.f; }   // the shells' program has lights in that register
         {
             double px = d.area * g_targetPix;
             bool litDraw = g_settings.lighting && !(m && (m->flags & MF_UNSHADED));
@@ -865,8 +984,6 @@ uint64_t g_shadowHash = 0;
 std::vector<Caster> g_casters;
 Vec3 g_shadowFocus{-2.f, 0.f, 0.f};   // table centre (top surface)
 Vec3 g_tableMin{-14, -1, -11}, g_tableMax{10, 0.05f, 11};
-bool g_tableFound = false;
-const Scene* g_tableScene = nullptr;   // the scene the table was found in (the title menu has none)
 
 // what lies inside the table, seen when it opens: the interior machinery and its blinkers. Flagged by node when
 // the table's scene is first rendered (the title menu, rendered before it, has no table).
@@ -875,7 +992,7 @@ std::vector<char> g_underNode;
 void renderShadowMap(Scene& scene, SceneCache& cache) {
     g_shadowActive = false;
     if (!g_settings.shadows || !g_shadowTarget) return;
-    if (g_tableScene != &scene && scene.find("tabletop parent/main tabletop") >= 0) {
+    if (!g_tableGiven && g_tableScene != &scene && scene.find("tabletop parent/main tabletop") >= 0) {
         g_tableFound = true;
         g_tableScene = &scene;
         int t = scene.find("tabletop parent/main tabletop");
@@ -989,14 +1106,16 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
             SceneCache& pc = cacheFor(*p.scene);
             for (int i : pc.meshNodes) {
                 const Node& n = p.scene->node(i);
-                if (!n.visibleInTree) continue;
+                if (!n.visibleInTree || n.transparency > 0.01f || !(n.layers & 0xFFFFF) || n.shellLit) continue;
                 Mat34 world = p.world * n.world;
                 const Mesh& mesh = p.scene->meshes()[n.mesh];
                 float depth;
                 if (!visibleAABB(g_shadowView * world, mesh.aabbMin, mesh.aabbMax, tanH, tanH, znear, zfar, depth)) continue;
                 for (int s = 0; s < mesh.surfaceCount; s++) {
                     const Surface& surf = p.scene->surfaces()[mesh.firstSurface + s];
-                    const Material* m = surf.material >= 0 ? &p.scene->materials()[surf.material] : nullptr;
+                    int mi = n.matOverride >= 0 ? n.matOverride
+                           : (s < (int)n.surfOverride.size() && n.surfOverride[s] >= 0) ? n.surfOverride[s] : surf.material;
+                    const Material* m = mi >= 0 ? &p.scene->materials()[mi] : nullptr;
                     if (m && (m->flags & (MF_ALPHA | MF_ADD | MF_SHADER | MF_UNSHADED))) continue;
                     g_casters.push_back({surf.verts, &surf, world, 0u});
                 }
@@ -1170,10 +1289,11 @@ void posterize() {
 // half smoothing: 2x along the framebuffer width (480x400 -> 240x400), mono and each stereo eye.
 int g_topMode = -1;   // 0 plain mono/stereo, 1 AA mono (2x along one axis)
 int g_topEyes = 0;
+bool g_aaNoRoom = false;   // the larger target did not fit in VRAM: drawn plain, the player's setting left as it is
 void ensureTopTargets(bool stereo) {
     // stereo already draws everything twice: supersampling there would make it four times mono's fill. With the
     // slider up the eyes are plain 400x240.
-    int mode = g_settings.antialias && !stereo ? 1 : 0;
+    int mode = g_settings.antialias && !stereo && !g_aaNoRoom ? 1 : 0;
     int eyes = stereo ? 2 : 1;
     if (mode == g_topMode && (mode != 0 || eyes <= g_topEyes)) return;
     for (int eye = 0; eye < 2; eye++)
@@ -1185,13 +1305,14 @@ void ensureTopTargets(bool stereo) {
     u32 flags = (kDisplayTransferFlags & ~GX_TRANSFER_SCALING(3)) | GX_TRANSFER_SCALING(scale);
     int make = mode == 1 ? 1 : 2;
     for (int eye = 0; eye < make; eye++) {
-        g_top[eye] = C3D_RenderTargetCreate(w, h, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+        g_top[eye] = C3D_RenderTargetCreate(w, h, GPU_RB_RGBA8, depthType(GPU_RB_DEPTH24_STENCIL8));
         if (!g_top[eye] && mode != 0) {        // out of VRAM: fall back to no AA
-            g_settings.antialias = false;
+            g_aaNoRoom = true;
             g_topMode = -1;
             ensureTopTargets(stereo);
             return;
         }
+        if (!g_top[eye]) break;                // no right eye: drawTop draws one
         C3D_RenderTargetSetOutput(g_top[eye], GFX_TOP, eye == 0 ? GFX_LEFT : GFX_RIGHT, flags);
     }
     g_topMode = mode;
@@ -1228,6 +1349,7 @@ bool init() {
     g_locUV = shaderInstanceGetUniformLocation(g_prog.vertexShader, "uvXform");
 
     g_locShadow = shaderInstanceGetUniformLocation(g_prog.vertexShader, "shadowMtx");
+    g_locColour = shaderInstanceGetUniformLocation(g_prog.vertexShader, "vtxColour");
     g_shellDvlb = DVLB_ParseFile((u32*)shell_shbin, shell_shbin_size);
     if (g_shellDvlb) {
         shaderProgramInit(&g_shellProg);
@@ -1253,7 +1375,7 @@ bool init() {
     g_sLocMV = shaderInstanceGetUniformLocation(g_shadowProg.vertexShader, "modelView");
     g_sLocDepth = shaderInstanceGetUniformLocation(g_shadowProg.vertexShader, "depthParams");
     if (C3D_TexInitShadow(&g_shadowTex, kShadowSize, kShadowSize)) {
-        g_shadowTarget = C3D_RenderTargetCreateFromTex(&g_shadowTex, GPU_TEXFACE_2D, 0, (GPU_DEPTHBUF)-1);
+        g_shadowTarget = C3D_RenderTargetCreateFromTex(&g_shadowTex, GPU_TEXFACE_2D, 0, kNoDepth);
         C3D_TexSetFilter(&g_shadowTex, GPU_LINEAR, GPU_LINEAR);
         C3D_TexSetWrap(&g_shadowTex, GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
         g_shadowTex.border = 0xFFFFFFFF;
@@ -1294,9 +1416,33 @@ bool init() {
     return g_dvlb != nullptr;
 }
 
-void exit() {
+void setTable(const Scene* scene, Vec3 focus, Vec3 min, Vec3 max) {
+    g_tableGiven = g_tableFound = g_dimTable = scene != nullptr;
+    g_tableScene = scene;
+    g_underNode.clear();
+    g_shadowHash = 0;
+    if (scene) { g_shadowFocus = focus; g_tableMin = min; g_tableMax = max; }
+    else { g_shadowFocus = {-2.f, 0.f, 0.f}; g_tableMin = {-14, -1, -11}; g_tableMax = {10, 0.05f, 11}; }
+}
+
+void setBakedLights(Vec3 moonDir, Vec3 moon, Vec3 lampPos, Vec3 lamp) {
+    g_bakedDir = normalize(moonDir);
+    g_bakedMoon = moon;
+    g_bakedLamp = lampPos;
+    g_bakedLampCol = lamp;
+}
+
+void setBakedFlicker(float lamp) { g_bakedFlicker = lamp; }
+
+void unloadTextures() {
     for (size_t i = 0; i < g_tex.size(); i++)
         if (g_texOk[i]) C3D_TexDelete(&g_tex[i]);
+    g_tex.clear();
+    g_texOk.clear();
+}
+
+void exit() {
+    unloadTextures();
     C3D_TexDelete(&g_white);
     if (g_quad) linearFree(g_quad);
     shaderProgramFree(&g_prog);
@@ -1327,6 +1473,7 @@ static bool dropFirstLevel(C3D_Tex& t) {
 }
 
 bool loadTextures(const char* dir, bool lowMemory) {
+    unloadTextures();
     char path[256];
     std::snprintf(path, sizeof path, "%s/index.txt", dir);
     FILE* idx = std::fopen(path, "r");
@@ -1349,6 +1496,7 @@ bool loadTextures(const char* dir, bool lowMemory) {
     // whole-file reads: one romfs request per texture (stdio import issues many small reads)
     std::vector<uint8_t> buf;
     for (int i : ids) {
+        busy();
         std::snprintf(path, sizeof path, "%s/%d.t3x", dir, i);
         FILE* f = std::fopen(path, "rb");
         if (!f) continue;
@@ -1564,12 +1712,13 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
                 uint32_t lm = lightMaskFor(scene, n, world, mesh.aabbMin, mesh.aabbMax);
                 for (int s = 0; s < mesh.surfaceCount; s++) {
                     const Surface& surf = p.scene->surfaces()[mesh.firstSurface + s];
-                    int mi = n.matOverride >= 0 ? n.matOverride : surf.material;
+                    int mi = n.matOverride >= 0 ? n.matOverride
+                           : (s < (int)n.surfOverride.size() && n.surfOverride[s] >= 0) ? n.surfOverride[s] : surf.material;
                     const Material* m = mi >= 0 ? &p.scene->materials()[mi] : nullptr;
                     if (m && (m->flags & MF_SHADER)) continue;
                     Draw d{&n, &surf, m, surf.verts, world, depth, lm, false};
                     d.noShadow = !p.receiveShadow;
-                    if (!p.receiveShadow) shellLight(d, *p.scene, n, world, mesh, lm);
+                    if (!p.receiveShadow || n.shellLit) shellLight(d, *p.scene, n, world, mesh, lm);
                     d.area = screenFraction(vm, mesh.aabbMin, mesh.aabbMax, tanX / 1.1f, tanY / 1.1f, cam.znear);
                     bool alpha = (m && (m->flags & (MF_ALPHA | MF_ADD | MF_ALPHA_HASH))) || n.transparency > 0.001f;
                     (alpha ? g_alpha : g_opaque).push_back(d);
@@ -1577,16 +1726,18 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
             }
         }
     }
-    if (&scene == g_tableScene && g_puffs && !g_puffs->empty() && g_puffMesh >= 0 && g_puffMesh < (int)scene.meshes().size()) {
-        const Mesh& pm = scene.meshes()[g_puffMesh];
-        if (pm.surfaceCount > 0) {
+    if (&scene == g_tableScene && g_puffs && !g_puffs->empty()) {
+        g_puffMats.clear();
+        g_puffMats.reserve(g_puffs->size());   // the draws point into it
+        for (int kind = 0; kind < 3; kind++) {
+            if (g_puffMeshes[kind] < 0 || g_puffMeshes[kind] >= (int)scene.meshes().size()) continue;
+            const Mesh& pm = scene.meshes()[g_puffMeshes[kind]];
+            if (pm.surfaceCount <= 0) continue;
             const Surface& surf = scene.surfaces()[pm.firstSurface];
             const Material* base = surf.material >= 0 ? &scene.materials()[surf.material] : nullptr;
-            g_puffMats.clear();
-            g_puffMats.reserve(g_puffs->size());   // the draws point into it
             Vec3 rx = normalize(cam.world.basis({1, 0, 0})), ry = normalize(cam.world.basis({0, 1, 0})), rz = normalize(cam.world.basis({0, 0, 1}));
             for (const Puff& f : *g_puffs) {
-                if (f.alpha <= 0.002f || f.size <= 0.f) continue;
+                if (f.kind != kind || f.alpha <= 0.002f || f.size <= 0.f) continue;
                 Vec3 c = view.xform(f.p);
                 if (-c.z < cam.znear) continue;
                 Material m = base ? *base : Material{};
@@ -1596,8 +1747,9 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
                 g_puffMats.push_back(m);
                 Mat34 w = Mat34::identity();
                 for (int r = 0; r < 3; r++) {
-                    w.m[r][0] = rx[r] * f.size;
-                    w.m[r][1] = ry[r] * f.size;
+                    float c = f.roll != 0.f ? std::cos(f.roll) : 1.f, s = f.roll != 0.f ? std::sin(f.roll) : 0.f;
+                    w.m[r][0] = (rx[r] * c + ry[r] * s) * f.size;
+                    w.m[r][1] = (ry[r] * c - rx[r] * s) * f.size;
                     w.m[r][2] = rz[r];
                     w.m[r][3] = f.p[r];
                 }
@@ -1688,6 +1840,7 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
     for (int eye = 0; eye < eyes; eye++) {
         C3D_RenderTarget* tgt = tgts[eye];
         C3D_RenderTargetClear(tgt, C3D_CLEAR_ALL, clear, 0);
+        if (tgt == g_top[0]) g_topWiped = g_frame;
         C3D_FrameDrawOn(tgt);
         g_targetPix = (double)tgt->frameBuf.width * tgt->frameBuf.height;
         g_stats.gpu[GF_TARGET_PIX] += g_targetPix;
@@ -1708,7 +1861,10 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
         C3D_TexBind(0, &g_shadowTex);
         C3D_TexShadowParams(true, g_settings.shadowBias);
         for (int sl = 0; sl < kLightSlots; sl++) { C3D_LightEnable(&g_lights[sl], false); g_slotCand[sl] = -1; }
-        setupGradingStages(scene.envBrightness, scene.envContrast, scene.envSaturation, g_settings.grading && scene.envAdjust && !g_settings.debugLight);
+        g_gradeB = scene.envBrightness;
+        g_gradeC = scene.envContrast;
+        g_gradeOn = g_settings.grading && scene.envAdjust && !g_settings.debugLight;
+        setupGradingStages(g_gradeB, g_gradeC, 1.f, g_gradeOn);
         drawList(scene, g_opaque, view, false);
         drawList(scene, g_alpha, view, true);
         if (g_postContrast > 1.01f) contrastPass(g_postContrast);
@@ -1767,7 +1923,7 @@ bool renderView(Scene& scene, const CameraView& cam, C3D_Tex* out, float aspect,
     C3D_RenderTarget* tgt = nullptr;
     for (auto& t : targets) if (t.first == out) tgt = t.second;
     if (!tgt) {
-        tgt = C3D_RenderTargetCreateFromTex(out, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+        tgt = C3D_RenderTargetCreateFromTex(out, GPU_TEXFACE_2D, 0, depthType(GPU_RB_DEPTH24_STENCIL8));
         if (!tgt) return false;
         targets.push_back({out, tgt});
     }
@@ -1794,9 +1950,16 @@ static C2D_Font g_serifFont = nullptr;
 static C2D_Font g_steelFont = nullptr;
 static const std::vector<TopSprite>* g_topSprites = nullptr;
 static float g_whiteout = 0.f;
+static const std::vector<Speck>* g_specks = nullptr;
+static uint32_t g_speckColor = 0;
 bool g_fontTried = false;
 void setPuffs(const std::vector<Puff>* puffs) { g_puffs = puffs; }
-void setPuffMesh(int mesh) { g_puffMesh = mesh; }
+void setPuffMesh(int mesh) { setPuffMeshes(mesh, -1, -1); }
+void setPuffMeshes(int mesh0, int mesh1, int mesh2) {
+    g_puffMeshes[0] = mesh0;
+    g_puffMeshes[1] = mesh1;
+    g_puffMeshes[2] = mesh2;
+}
 static const std::vector<TopLabel>* g_labels = nullptr;
 static int g_splatFrame = -1;
 static float g_splatAlpha = 0.f;
@@ -1904,6 +2067,10 @@ int labelTexture(int slot, const char* text, int w, int h, int raster, int pad, 
     return kRuntimeTexBase + slot;
 }
 
+static void (*g_topDraw)(void*, float, float) = nullptr;
+static void* g_topDrawCtx = nullptr;
+void setTopDraw(void (*draw)(void* ctx, float sx, float sy), void* ctx) { g_topDraw = draw; g_topDrawCtx = ctx; }
+
 void overlay(const char* text, float black, int visibleChars, float flash) {
     if (!g_textBuf) g_textBuf = C2D_TextBufNew(4096);
     C2D_TextBufClear(g_textBuf);
@@ -1928,6 +2095,13 @@ void overlay(const char* text, float black, int visibleChars, float flash) {
         jy = shakeOn ? (float)(rand() % 2) : 0.f;
         if (shakeOn && jx == 0.f && jy == 0.f) jx = 1.f;   // a shake frame always moves
         shakeNext = now + (u64)(0.03 * SYSCLOCK_ARM11);
+    }
+    if (g_topWiped != g_frame) {
+        // no room behind it this frame (the lobby, a wait): the last frame, colour and depth, would show through
+        g_topWiped = g_frame;
+        g_lastEyes = g_frameSlider > 0.f && g_top[1] ? 2 : 1;
+        for (int eye = 0; eye < g_lastEyes; eye++)
+            if (g_top[eye]) C3D_RenderTargetClear(g_top[eye], C3D_CLEAR_ALL, 0x000000FF, 0);
     }
     begin2D();
     for (int eye = 0; eye < g_lastEyes; eye++) {
@@ -1956,6 +2130,22 @@ void overlay(const char* text, float black, int visibleChars, float flash) {
                 C2D_DrawImageAt(img, 0, 0, 0.8f, &tint, 400.f * sx / img.subtex->width, 240.f * sy / img.subtex->height);
                 C2D_Flush();
                 C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+            }
+        }
+        if (g_specks && !g_specks->empty()) {
+            Mat34 view = inverse(g_lastCam.world);
+            float tanY = std::tan(deg2rad(g_lastCam.fovDeg) * 0.5f), tanX = tanY * (400.f / 240.f);
+            for (const Speck& s : *g_specks) {
+                Vec3 v = view.xform(s.p);
+                float d = -v.z;
+                if (d < 0.3f) continue;
+                float x = 200.f + v.x / d / tanX * 200.f, y = 120.f - v.y / d / tanY * 120.f;
+                float h = s.size / d / tanY * 120.f;
+                if (h < 0.35f || x < -h || x > 400.f + h || y < -h || y > 240.f + h) continue;
+                float a = std::min(1.f, h);   // under a pixel: fainter instead of smaller
+                h = std::max(1.f, h);
+                C2D_DrawRectSolid((x - h * 0.5f) * sx, (y - h * 0.5f) * sy, 0.77f, h * sx, h * sy,
+                                  (g_speckColor & 0xFFFFFFu) | ((u32)(a * (g_speckColor >> 24)) << 24));
             }
         }
         if (g_whiteout > 0.f) C2D_DrawRectSolid(0, 0, 0.78f, 400.f * sx, 240.f * sy, C2D_Color32f(1, 1, 1, g_whiteout));
@@ -1991,6 +2181,12 @@ void overlay(const char* text, float black, int visibleChars, float flash) {
                     float lf = C2D_FontGetInfo(font)->lineFeed, k = L.h / lf;
                     float ox, oy, rx, ry, ux, uy;
                     if (!proj(L.p, ox, oy) || !proj(L.p + L.right * L.h, rx, ry) || !proj(L.p + L.up * L.h, ux, uy)) continue;
+                    // beside the camera (a player's name while the view leans over the counter): its flat projection
+                    // would smear the letters across the whole screen
+                    const float half = 0.3f * L.h * (float)std::strlen(L.s);
+                    float ex, ey;
+                    if (!proj(L.p + L.right * half, ex, ey) || !proj(L.p - L.right * half, ex, ey) ||
+                        std::hypot(ux - ox, uy - oy) > 120.f) continue;
                     float ax = (rx - ox) / L.h * k, ay = (ry - oy) / L.h * k;   // per text pixel along x
                     float bx = -(ux - ox) / L.h * k, by = -(uy - oy) / L.h * k;  // per text pixel along y (down)
                     C3D_Mtx saved, m;
@@ -2043,10 +2239,24 @@ void overlay(const char* text, float black, int visibleChars, float flash) {
                 C2D_Font font = (T.font == 1 && g_dotFont) ? g_dotFont : (T.font == 2 && g_serifFont) ? g_serifFont
                               : (T.font == 3 && g_steelFont) ? g_steelFont : g_dialogueFont;
                 float lf = C2D_FontGetInfo(font)->lineFeed, g = T.px / lf;
-                char buf[80];
+                char buf[160];
                 std::snprintf(buf, sizeof buf, "%s", T.s);
                 if (T.chars > 0 && T.chars < (int)sizeof buf) buf[T.chars] = 0;
-                C2D_Text t;
+                if (T.dotsTo > 0.f) {
+                    // the original's label is clipped at its right edge: only whole dots here
+                    auto width = [&](const char* str) {
+                        C2D_Text m;
+                        float w = 0.f;
+                        C2D_TextFontParse(&m, font, g_textBuf, str);
+                        C2D_TextGetDimensions(&m, g, g, &w, nullptr);
+                        return w;
+                    };
+                    float w = width(buf), dot = (width("..........") - width(".....")) / 5.f;
+                    size_t n = std::strlen(buf);
+                    for (; dot > 0.f && w + dot <= T.dotsTo && n + 1 < sizeof buf; w += dot) buf[n++] = '.';
+                    buf[n] = 0;
+                }
+                C2D_Text t, tail;
                 C2D_TextFontParse(&t, font, g_textBuf, buf);
                 C2D_TextOptimize(&t);
                 // label pixels (u, v) -> Godot view: pos + pivot + R * S * ((u, v) - pivot) -> 3DS pixels
@@ -2073,6 +2283,13 @@ void overlay(const char* text, float black, int visibleChars, float flash) {
                 if (T.shadow)
                     C2D_DrawText(&t, C2D_WithColor, cx + T.shadowX, T.shadowY, z, g, g, T.color & 0xFF000000u);
                 C2D_DrawText(&t, C2D_WithColor, cx, 0.f, z + 0.01f, g, g, T.color);
+                if (T.tail[0]) {
+                    const float x = T.dotsTo + 16.f;
+                    C2D_TextFontParse(&tail, font, g_textBuf, T.tail);
+                    C2D_TextOptimize(&tail);
+                    if (T.shadow) C2D_DrawText(&tail, C2D_WithColor, x + T.shadowX, T.shadowY, z, g, g, T.color & 0xFF000000u);
+                    C2D_DrawText(&tail, C2D_WithColor, x, 0.f, z + 0.01f, g, g, T.color);
+                }
                 C2D_ViewRestore(&saved);
             }
         };
@@ -2084,6 +2301,7 @@ void overlay(const char* text, float black, int visibleChars, float flash) {
             C2D_DrawRectSolid(0, 0, 0.9f, 400 * sx, 240 * sy, C2D_Color32(0, 0, 0, (u8)(clampf(black, 0, 1) * 255)));
         if (g_texts2d)
             for (const Text2D& T : *g_texts2d) if (T.overBlack) drawText2D(T);   // text on the faded-out screen
+        if (g_topDraw) g_topDraw(g_topDrawCtx, sx, sy);
         if (text && *text) {
             float ox = jx, oyj = jy;   // 3DS pixels
             // backdrop (ColorRect 38.93x40 at 468,424, scale 13.969 x 1.748 about pivot x 20)
@@ -2132,6 +2350,7 @@ void frameEnd() {
 }
 
 void setTopSprites(const std::vector<TopSprite>* sprites) { g_topSprites = sprites; }
+void setSpecks(const std::vector<Speck>* specks, uint32_t color) { g_specks = specks; g_speckColor = color; }
 void setWhiteout(float a) { g_whiteout = clampf(a, 0.f, 1.f); }
 
 void setBrightness(float b) { g_boost = std::round(std::max(0.1f, b) * 20.f) / 20.f; }
@@ -2167,7 +2386,7 @@ bool renderIcon(Scene& scene, const Mat34& world, const CameraView& cam, C3D_Tex
     C3D_RenderTarget* tgt = nullptr;
     for (auto& t : targets) if (t.first == out) tgt = t.second;
     if (!tgt) {
-        tgt = C3D_RenderTargetCreateFromTex(out, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
+        tgt = C3D_RenderTargetCreateFromTex(out, GPU_TEXFACE_2D, 0, depthType(GPU_RB_DEPTH24_STENCIL8));
         if (!tgt) return false;
         targets.push_back({out, tgt});
     }

@@ -25,7 +25,7 @@ The behaviour was read from the original game's scripts and reimplemented in ori
 | Main | 8 | 8 | 8 | 2 | 8 | 0 | 0 | 0 | 0 |
 | Double or nothing | 3 | 3 | 2 | 1 | 1 | 1 | 1 | 2 | 8 |
 
-- **Grabbing items:** each grab picks uniformly among item types that are still under their pool limit. The player places each item in a slot. If the grid is full, the item goes back ("no space") and grabbing ends. The dealer places its items in random free slots. Items stay between loads and are cleared at a new batch.
+- **Grabbing items:** each grab picks uniformly among item types that are still under their pool limit. The player places each item in a slot. On the first load of a set that starts at 2 health, neither side can draw a handsaw. If the grid is full, the item goes back ("no space") and grabbing ends. The dealer places its items in random free slots. Items stay between loads and are cleared at a new batch.
 - **Double or nothing:** every round is random:
   - health 2–4;
   - 2–8 shells, of which `max(1, total/2)` are live;
@@ -52,8 +52,8 @@ The behaviour was read from the original game's scripts and reimplemented in ori
 | Beer | Racks the chamber shell out and shows it. Racking out the last shell ends the load. |
 | Cigarettes | +1 health, up to max. |
 | Handcuffs | The opponent loses their next turn and breaks free on the one after. Not usable while the opponent is cuffed. |
-| Expired medicine | 40%: +2 health (up to max). 60%: −1 health. The player can die from it; the dealer won't use it at 1 health. |
-| Burner phone | Tells one future shell: a random position from 2 to the last, where position 9 reads as 8 (*quirk*). With one shell left: "how unfortunate". |
+| Expired medicine | 50%: +2 health (up to max). 50%: −1 health. The player can die from it; the dealer won't use it at 1 health. |
+| Burner phone | Tells one future shell: a random position from 2 to the last, where the 8th becomes the 7th (*quirk*: with 8 shells the 7th comes up twice as often). With one shell left: "how unfortunate". |
 | Inverter | Flips the chamber shell. |
 | Adrenaline | Take one of the opponent's items and use it now. Not adrenaline, and not cuffs or saw when they would be invalid. The steal times out after 7 s; the timer is in the flow layer, which then calls `cancelSteal()`. |
 
@@ -95,3 +95,24 @@ These are implementation choices, not read from the scripts:
 - **Live shell at itself:** the turn passes to the player (as in play). The original's code path here reuses a stale flag.
 - **Dealer's saw after a blank at itself:** the barrel regrows before the dealer goes again. Every shot uses the saw at most once.
 - **Grab order:** the player grabs items before the dealer at each load. Only the random sequence depends on this.
+
+# Multiplayer rules
+
+`src/game/table_rules.{h,cpp}` models a match for 2 to 4 players, from the original's v2.2.0 multiplayer. It runs on the host's console only. Every action names the seat asking, and does nothing if that seat isn't allowed it. Tests: `make test only=table`. The tables of health, items and loads are in [multiplayer.md](multiplayer.md).
+
+- **Phases:** `Grab` (everybody at once) → `Turn` → `Steal`, `Jam` or `Aim` → … → `LoadOver` → `RoundOver` → `MatchOver`. `nextLoad()` and `nextRound()` are separate calls so the host can wait for everyone's animations.
+- **Secrets:** pass every event through `viewFor(event, seat)` before sending it. It removes what the magnifier and phone told somebody else.
+- **Shotgun:** once taken, it must be fired. A blank on yourself keeps the turn, also into the next load. Emptying it with beer gives the turn away.
+- **Jammer:** the target misses one turn. They can't be jammed again until the turn after that.
+- **Phone:** never tells the second shell (*quirk*), and says nothing with two shells or fewer.
+- **Items of the dead**, and of players who left, stay on the table and can be stolen.
+- **Out of time:** taking items ends, a turn passes, and an adrenaline or jammer without a choice is wasted.
+- **Results:** "deaths" counts every live hit taken, not only fatal ones (*quirk*), and damage counts in full past zero. Ties go to the later seat.
+
+Deliberate differences from the original:
+
+- Adrenaline can't be used when nothing on the table could be stolen. The original checks this only in part, and can leave a player stuck.
+- An item handed back when time runs out no longer counts towards the limits.
+- When a player leaves on their turn, the next seat plays. The original goes to the lowest seat.
+- Custom item counts apply to the load they are set for. The original reads the load before.
+- A custom load needs at least one live shell.

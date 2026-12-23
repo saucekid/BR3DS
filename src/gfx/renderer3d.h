@@ -105,16 +105,23 @@ struct Prop {
     // console, its glossy colour depending on the lights the map darkens)
     bool receiveShadow = true;
 };
+// The table scene: shadows are drawn on the area between min and max (its top at max.y) from the lamps near `focus`,
+// and the puffs belong to it. nullptr: back to the single-player table, which the renderer finds by itself.
+void setTable(const Scene* scene, Vec3 focus = {}, Vec3 min = {}, Vec3 max = {});
 // Soft smoke sprites (world position, world size, alpha), drawn over the frame by overlay().
 struct Puff {
     Vec3 p;
     float size = 1.f, alpha = 0.f;
     Vec3 col{0.42f, 0.4f, 0.38f};   // the muzzle smoke's grey; lit emitter smoke carries its light's colour
+    int kind = 0;
+    float roll = 0.f;               // turned about the view's axis (radians)
 };
 void setPuffs(const std::vector<Puff>* puffs);
 // the particles' draw pass (the smoke QuadMesh with mat_smoke) in the table scene: puffs are drawn as camera-facing
 // quads in the 3D alpha pass, so the cigarette, hands and gun hide them where they are in front
 void setPuffMesh(int mesh);
+// a quad for each Puff::kind (1 and 2 are the multiplayer's blood)
+void setPuffMeshes(int mesh0, int mesh1, int mesh2);
 // Text placed in the world (the letters typed on the signature machine), drawn over the top screen.
 // Runtime text on a Label3D's spot (baked text can't change): h is the em height in world units;
 // font 0 = fake receipt, 1 = DOTMATRI (the counter); align 0 = centre, 2 = right edge at p.
@@ -135,6 +142,8 @@ struct Text2D {
     bool shadow = true;
     float shadowX = -3.f, shadowY = 3.f;
     bool center = false;      // x is the line's centre
+    float dotsTo = 0.f;       // dots after the text up to this label x (0 = none), then `tail`
+    char tail[32] = {0};
     bool overBlack = false;   // drawn over the fade to black (the double or nothing unlock)
 };
 void setTexts2D(const std::vector<Text2D>* texts);
@@ -145,6 +154,9 @@ struct TopSprite {
     uint32_t color = 0xFFFFFFFFu;
 };
 void setTopSprites(const std::vector<TopSprite>* sprites);
+// Small square specks in the world, one colour (heaven's drifting ash), over the 3D and under the white-out.
+struct Speck { Vec3 p; float size; };
+void setSpecks(const std::vector<Speck>* specks, uint32_t color = 0xFF000000u);
 // The top screen washed toward white (0..1), over the 3D and under the 2D sprites (heaven's white-out).
 void setWhiteout(float a);
 // A Label3D's text redrawn at runtime (the signed name), in the counter's DOTMATRI, into a texture laid out like
@@ -159,9 +171,15 @@ void setProps(const std::vector<Prop>* props);
 // An extra contrast about mid grey on the next top-screen frames (1 = none): the muzzle flash's spike.
 void setPostContrast(float k);
 
+// The lights the animated people of a scene with baked light stand in (MF_BAKED on a skinned mesh): a far one shining
+// along moonDir, and one at lampPos fading with the distance; colours over the texture's own share.
+void setBakedLights(Vec3 moonDir, Vec3 moon, Vec3 lampPos, Vec3 lamp);
+void setBakedFlicker(float lamp);   // the lamp's strength now, over what was packed (1)
+
 bool init();
 void exit();
 bool loadTextures(const char* dir, bool lowMemory = false);   // lowMemory: mipmapped textures a size down
+void unloadTextures();   // all of them: nothing loaded with them may be drawn after
 Settings& settings();
 const Stats& stats();
 
@@ -171,6 +189,9 @@ void drawTop(Scene& scene, const CameraView& cam);
 // 2D over the top screen after drawTop: black fade (0..1) and the dialogue box, showing the first
 // `visibleChars` characters of `text` (typing; < 0 = all).
 // `flash` (0..1) washes the frame toward warm white (the revival).
+// Called while overlay() draws, for each eye, over the black: 2D drawing of the caller's own on the 400 x 240 top screen,
+// every coordinate times sx, sy (the target may be larger). nullptr: nothing.
+void setTopDraw(void (*draw)(void* ctx, float sx, float sy), void* ctx = nullptr);
 void overlay(const char* text, float black, int visibleChars = -1, float flash = 0.f);
 void frameEnd();
 void setBrightness(float b);   // multiplies every light (1 normal); stepped by 0.05

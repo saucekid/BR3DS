@@ -15,6 +15,7 @@ var tex_dir := ""
 func _init():
 	var args := OS.get_cmdline_user_args()
 	out_dir = args[0]
+	TranslationServer.set_locale("EN")
 	tex_dir = out_dir.path_join("embedded")
 	DirAccess.make_dir_recursive_absolute(tex_dir)
 	_run.call_deferred(args.slice(1))
@@ -181,7 +182,7 @@ func _walk(n : Node, parent : int, nodes : Array) -> void:
 			"font_outline_color": jv(n.get_theme_color("font_outline_color")),
 			"line_spacing": n.get_theme_constant("line_spacing")}
 	if n is Label:
-		d["label"] = {"text": n.text, "h_align": n.horizontal_alignment, "v_align": n.vertical_alignment,
+		d["label"] = {"text": n.text, "tr": tr(n.text), "h_align": n.horizontal_alignment, "v_align": n.vertical_alignment,
 			"autowrap": n.autowrap_mode, "uppercase": n.uppercase, "visible_ratio": n.visible_ratio,
 			"visible_characters": n.visible_characters}
 		if n.label_settings: d["label"]["settings"] = res_props(n.label_settings)

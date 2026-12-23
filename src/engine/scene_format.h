@@ -21,7 +21,7 @@ enum Prop : uint16_t {
     P_transparency, P_modulate, P_self_modulate, P_color, P_layers, P_emitting, P_cast_shadow,
     P_env_brightness, P_env_contrast, P_text, P_rotation_x, P_rotation_y, P_rotation_z,
     P_position_x, P_position_y, P_position_z, P_env_saturation, P_visible_ratio, P_light_color,
-    P_quaternion, P_nodemat_albedo
+    P_quaternion, P_nodemat_albedo, P_surf0_uv1_offset
 };
 
 enum ValueKind : uint16_t { VK_FLOAT, VK_VEC2, VK_VEC3, VK_QUAT, VK_COLOR, VK_BOOL, VK_STRING, VK_INT };
@@ -39,7 +39,8 @@ enum MatFlags : uint32_t {
     MF_NEAREST = 1 << 8, MF_CLAMP = 1 << 9, MF_DEPTH_PREPASS = 1 << 10, MF_NO_DEPTH = 1 << 11,
     MF_ALPHA_HASH = 1 << 12, MF_SHADER = 1 << 13,
     MF_GLOSSY = 1 << 14,  // untextured, roughness < 0.1: the original's reflections lift it (the shells' plastic)
-    MF_SPECULAR = 1 << 15 // set at runtime: lit with a specular highlight (Godot's GGX, as a Phong lobe)
+    MF_SPECULAR = 1 << 15, // set at runtime: lit with a specular highlight (Godot's GGX, as a Phong lobe)
+    MF_BAKED = 1 << 16    // the light lies in the normals (tools/table_outside.py), over emissionEnergy (1, 4 or 16); 0: a finished picture
 };
 
 struct Section { uint32_t count, offset; };

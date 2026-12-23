@@ -11,4 +11,4 @@ shift
 goto loop
 :build
 if not exist build\host mkdir build\host
-cl /nologo /std:c++20 /O2 /EHsc /W3 /wd4244 /wd4267 /wd4305 /D_CRT_SECURE_NO_WARNINGS /Isrc /Fobuild\host\ /Fe%OUT% %SRCS%
+cl /nologo /std:c++20 /O2 /EHsc /W3 /wd4244 /wd4267 /wd4305 /D_CRT_SECURE_NO_WARNINGS /Isrc /Fobuild\host\ /Fe%OUT% %SRCS% /link ws2_32.lib

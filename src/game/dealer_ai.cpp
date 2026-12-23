@@ -144,7 +144,7 @@ DealerAction Rules::dealerStep() {
     }
 
     if (want != Item::None) {
-        if (want == Item::Medicine) medicineHeal = rng.unit() < 0.4f;
+        if (want == Item::Medicine) medicineHeal = rng.unit() < kMedicineHeal;
         amount_[1][(int)want]--;
         int dealerSlot = firstSlotOf(inv_[1], want);
         bool stealing = dealerSlot < 0 && want != Item::Adrenaline && dAdrenalineSetup_ && firstSlotOf(inv_[0], want) >= 0;

@@ -4,6 +4,8 @@
 .fvec projection[4], modelView[4]
 .fvec uvXform        ; xy = scale, zw = offset (V already flipped on the CPU)
 .fvec shadowMtx[3]   ; object -> (s*d, t*d, d) for the shadow map (perspective mode divides by d)
+.fvec vtxColour      ; the colour handed on: (normal * x + y) * (1 + normal.w * z); 0, 1, 0: white; else light
+                     ; worked out at pack time, normal.w being the share of the lamp that flickers
 
 .constf myconst(0.0, 1.0, -1.0, 0.5)
 .alias  zeros myconst.xxxx
@@ -76,6 +78,12 @@
 
 degenerate:
 	mov outnq, r0
-	mov outclr, ones
+	mul r7.xyz, vtxColour.xxx, innrm.xyz
+	add r7.xyz, vtxColour.yyy, r7.xyz
+	mul r8.x, vtxColour.z, innrm.w
+	add r8.x, ones, r8.x
+	mul r7.xyz, r8.xxx, r7.xyz
+	mov r7.w, ones
+	mov outclr, r7
 	end
 .end

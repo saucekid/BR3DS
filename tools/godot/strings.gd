@@ -1,6 +1,7 @@
 # Exports the game's own UI/dialogue strings for one locale to a text file (key|text per line), read by
 # the 3DS build from romfs/data/text_<LOCALE>.txt. Keys are the tr("...") keys used in res://scripts.
-# Usage: godot --headless --path <project> --script res://strings.gd -- <out file> [LOCALE]
+# Usage: godot --headless --path <project> --script res://strings.gd -- <out file> [LOCALE] [table [folder of the readable project]]
+# "table": the multiplayer's texts instead (tr() keys and scene strings under res://multiplayer), for romfs/table.
 extends SceneTree
 
 func _init():
@@ -9,6 +10,9 @@ func _init():
 	var locale = args[1] if args.size() > 1 else "EN"
 	TranslationServer.set_locale(locale)
 	var keys = {}
+	if args.size() > 2 and args[2] == "table":
+		_table(out_path, locale, args[3] if args.size() > 3 else "res:/")
+		return
 	var re = RegEx.new()
 	re.compile("tr\\(\"([^\"]+)\"\\)")
 	var dir = DirAccess.open("res://scripts")
@@ -41,4 +45,35 @@ func _init():
 			n += 1
 	f.close()
 	print("strings: ", n, " for ", locale)
+	quit()
+
+# root: a copy of the project with readable scripts (the packaged one holds them compiled)
+func _table(out_path, locale, root):
+	var tr_ : Translation = load("res://multiplayer/mp_localization/Buckshot Roulette - Localization Sheet - multiplayer24.%s.translation" % locale)
+	var base : Translation = null
+	for d in ["res://localization"]:
+		if DirAccess.dir_exists_absolute(d):
+			for n in DirAccess.get_files_at(d):
+				if n.ends_with("." + locale + ".translation"): base = load(d + "/" + n)
+	var re = RegEx.new()
+	re.compile("\"([A-Z][A-Z0-9_ ]{2,})\"")
+	var keys = {}
+	var todo = [root + "/multiplayer"]
+	while todo.size():
+		var d = todo.pop_back()
+		for s in DirAccess.get_directories_at(d): todo.append(d + "/" + s)
+		for n in DirAccess.get_files_at(d):
+			if n.ends_with(".gd") or n.ends_with(".tscn") or n.ends_with(".tres"):
+				for m in re.search_all(FileAccess.get_file_as_string(d + "/" + n)): keys[m.get_string(1)] = true
+	var f = FileAccess.open(out_path, FileAccess.WRITE)
+	var got = 0
+	for k in keys.keys():
+		var v = String(tr_.get_message(k))
+		if v == "" and base: v = String(base.get_message(k))
+		if v == "": v = String(TranslationServer.translate(k))
+		if v != "" and v != k:
+			f.store_line(k + "|" + v.replace("\n", "\\n"))
+			got += 1
+	f.close()
+	print("strings: ", got, " for ", locale)
 	quit()

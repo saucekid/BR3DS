@@ -16,7 +16,8 @@ struct Status {
     int plays = 0;       // play calls so far (the spike log takes the difference)   // a playing stream found with nothing queued (it went silent)
 };
 
-bool init(bool lowMemory = false);   // lowMemory: longer sounds kept at half the rate
+// lowMemory: longer sounds kept at half the rate. dir: the folder with index.txt; after exit() another may be loaded.
+bool init(bool lowMemory = false, const char* dir = "romfs:/sfx");
 void exit();
 const Status& status();
 
@@ -27,6 +28,7 @@ void stop(int handle);
 void stopSound(int sound);
 bool playing(int handle);
 void setGain(int handle, float gain);
+void setPan(int handle, float pan);       // -1 left .. 1 right
 void setPitch(int handle, float pitch);   // playback rate multiplier (the slow-motion pitch shift)
 void setLowPass(int handle, float hz);   // streams only; >= 16 kHz turns the filter off
 void stopAll();

@@ -23,7 +23,23 @@ public:
             map_[line.substr(0, bar)] = v;
         }
         std::fclose(f);
+        // text dumped from v1.2.0 still quotes the old medicine odds (rules.h kMedicineHeal)
+        auto med = map_.find("MEDICINE DESC");
+        if (med != map_.end()) {
+            size_t p = med->second.find("40%");
+            if (p != std::string::npos) med->second.replace(p, 3, "50%");
+        }
         return true;
+    }
+    // A line with a number in it. v2.2.0 marks its place ("%s LIVE ROUNDS."); v1.2.0 has none and the number
+    // goes in front. An empty `num` (the burner phone) leaves just the words.
+    std::string with(const std::string& key, const std::string& num) const {
+        std::string s = (*this)(key);
+        size_t p = s.find("%s");
+        if (p != std::string::npos) s.replace(p, 2, num);
+        else if (!num.empty()) s = num + " " + s;
+        size_t a = s.find_first_not_of(' ');
+        return a == std::string::npos ? "" : s.substr(a);
     }
     const std::string& operator()(const std::string& key) const {
         auto it = map_.find(key);

@@ -31,7 +31,7 @@ std::vector<Sound> gSounds;
 
 struct Voice {
     int handle = 0, sound = -1;
-    float gain = 1.f;
+    float gain = 1.f, pan = 0.f;
     u64 started = 0;
     ndspWaveBuf wb{};
 };
@@ -41,11 +41,11 @@ struct Stream {
     // requests (game thread, under the lock)
     bool wantOpen = false, wantClose = false;
     int sound = -1, handle = 0;
-    float gain = 1.f, pitch = 1.f, start = 0.f;
+    float gain = 1.f, pitch = 1.f, start = 0.f, pan = 0.f;
     bool loop = false, gainDirty = false, lpDirty = false, rateDirty = false;
     float lowPass = 0.f;
     // decoder (thread): the requests it last took, copied under the lock so the file work runs without it
-    struct Cur { int sound = -1, handle = 0; float gain = 1.f, pitch = 1.f, start = 0.f, lowPass = 0.f; bool loop = false; } cur;
+    struct Cur { int sound = -1, handle = 0; float gain = 1.f, pitch = 1.f, start = 0.f, lowPass = 0.f; bool loop = false; float pan = 0.f; } cur;
     OggVorbis_File vf{};
     bool open = false, primed = false;
     int channels = 1;
@@ -60,6 +60,7 @@ bool gOk = false;
 float gMaster = 1.f;
 int gNextHandle = 1;
 Status gStatus;
+std::string gDir = "romfs:/sfx";
 
 void applyLowPass(int ch, float hz) {
     // from 8 kHz up the filter is open: the fixed-point coefficients near the DSP's Nyquist (16.4 kHz) are
@@ -84,9 +85,11 @@ void applyLowPass(int ch, float hz) {
     }
 }
 
-void mix(int ch, float vol) {
+void mix(int ch, float vol, float pan) {
     float m[12] = {};
-    m[0] = m[1] = std::clamp(vol, 0.f, 1.f);
+    vol = std::clamp(vol, 0.f, 1.f);
+    m[0] = vol * std::min(1.f, 1.f - pan);   // the nearer side stays at full
+    m[1] = vol * std::min(1.f, 1.f + pan);
     ndspChnSetMix(ch, m);
 }
 
@@ -105,8 +108,8 @@ void streamClose(int i) {
 bool streamOpen(int i) {
     Stream& s = gStreams[i];
     streamClose(i);
-    char path[64];
-    std::snprintf(path, sizeof path, "romfs:/sfx/%d.ogg", s.cur.sound);
+    char path[96];
+    std::snprintf(path, sizeof path, "%s/%d.ogg", gDir.c_str(), s.cur.sound);
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     if (ov_open(f, &s.vf, nullptr, 0) != 0) { std::fclose(f); return false; }
@@ -117,7 +120,7 @@ bool streamOpen(int i) {
     ndspChnSetInterp(i, NDSP_INTERP_LINEAR);
     ndspChnSetRate(i, vi->rate * s.cur.pitch);
     ndspChnSetFormat(i, vi->channels == 2 ? NDSP_FORMAT_STEREO_PCM16 : NDSP_FORMAT_MONO_PCM16);
-    mix(i, s.cur.gain * gMaster);
+    mix(i, s.cur.gain * gMaster, s.cur.pan);
     applyLowPass(i, s.cur.lowPass);
     for (auto& w : s.wb) w.status = NDSP_WBUF_DONE;
     s.open = true;
@@ -128,17 +131,23 @@ bool streamOpen(int i) {
 bool streamFill(int i, int b) {
     Stream& s = gStreams[i];
     char* out = reinterpret_cast<char*>(s.pcm[b]);
+    if (!out) return false;
     int want = kStreamFrames * s.channels * 2, got = 0, section;
+    bool rewound = false;
     while (got < want) {
         long n = ov_read(&s.vf, out + got, want - got, &section);
+        if (n == OV_HOLE) continue;   // a gap in the data: the decoder goes on after it
         if (n <= 0) {
-            if (n == 0 && s.cur.loop) {
+            // back to the loop point; nothing to read there either (a bad offset, a failed seek) ends the stream,
+            // where it would spin here for good
+            if (n == 0 && s.cur.loop && !rewound) {
                 const Sound& snd = gSounds[s.cur.sound];
-                ov_time_seek(&s.vf, (ogg_int64_t)(snd.loopOffset * 1000));
-                continue;
+                rewound = ov_time_seek(&s.vf, (ogg_int64_t)(snd.loopOffset * 1000)) == 0;
+                if (rewound) continue;
             }
             break;
         }
+        rewound = false;
         got += (int)n;
     }
     if (got <= 0) return false;
@@ -162,8 +171,8 @@ void streamThread(void*) {
             bool doClose = s.wantClose, doOpen = s.wantOpen;
             bool gainD = s.gainDirty, rateD = s.rateDirty, lpD = s.lpDirty;
             s.wantClose = s.wantOpen = s.gainDirty = s.rateDirty = s.lpDirty = false;
-            if (doOpen) s.cur = {s.sound, s.handle, s.gain, s.pitch, s.start, s.lowPass, s.loop};
-            if (gainD) s.cur.gain = s.gain;
+            if (doOpen) s.cur = {s.sound, s.handle, s.gain, s.pitch, s.start, s.lowPass, s.loop, s.pan};
+            if (gainD) { s.cur.gain = s.gain; s.cur.pan = s.pan; }
             if (rateD) s.cur.pitch = s.pitch;
             if (lpD) s.cur.lowPass = s.lowPass;
             LightLock_Unlock(&gLock);
@@ -175,7 +184,7 @@ void streamThread(void*) {
                 LightLock_Unlock(&gLock);
             }
             if (!s.open) continue;
-            if (gainD) mix(i, s.cur.gain * gMaster);
+            if (gainD) mix(i, s.cur.gain * gMaster, s.cur.pan);
             if (rateD) {
                 vorbis_info* vi = ov_info(&s.vf, -1);
                 if (vi) ndspChnSetRate(i, vi->rate * std::max(0.05f, s.cur.pitch));
@@ -222,6 +231,7 @@ int playStream(int sound, float gain, float pitch, bool loop, float start) {
     s.loop = loop;
     s.start = start;
     s.lowPass = 0.f;
+    s.pan = 0.f;
     s.wantClose = true;
     s.wantOpen = true;
     s.handle = gNextHandle++;
@@ -232,14 +242,18 @@ int playStream(int sound, float gain, float pitch, bool loop, float start) {
 
 } // namespace
 
-float dbToGain(float db) { return std::pow(10.f, db / 20.f); }
+// No more than a channel gives: above that, fades ran at the wrong pace and a volume turned down lowered the music before the effects.
+float dbToGain(float db) { return std::min(1.f, std::pow(10.f, db / 20.f)); }
 
-bool init(bool lowMemory) {
+bool init(bool lowMemory, const char* dir) {
+    gDir = dir;
+    gQuit = false;
+    gStatus = Status{};
     Result r = ndspInit();
     gStatus.ndsp = (int)r;
     gOk = R_SUCCEEDED(r);
     // the index is read even without the DSP so ids/stems still resolve
-    if (FILE* f = std::fopen("romfs:/sfx/index.txt", "r")) {
+    if (FILE* f = std::fopen((gDir + "/index.txt").c_str(), "r")) {
         char line[512];
         while (std::fgets(line, sizeof line, f)) {
             int id, st, lp;
@@ -267,8 +281,8 @@ bool init(bool lowMemory) {
     for (int id = 0; id < (int)gSounds.size(); id++) {
         Sound& s = gSounds[id];
         if (s.stream) continue;
-        char path[64];
-        std::snprintf(path, sizeof path, "romfs:/sfx/%d.pcm", id);
+        char path[96];
+        std::snprintf(path, sizeof path, "%s/%d.pcm", gDir.c_str(), id);
         FILE* f = std::fopen(path, "rb");
         if (!f) continue;
         std::fseek(f, 0, SEEK_END);
@@ -320,7 +334,7 @@ bool init(bool lowMemory) {
 }
 
 void exit() {
-    if (!gOk) return;
+    if (!gOk) { gSounds.clear(); return; }
     gQuit = true;
     if (gThread) { threadJoin(gThread, U64_MAX); threadFree(gThread); }
     for (int i = 0; i < kStreams; i++) streamClose(i);
@@ -329,6 +343,12 @@ void exit() {
         for (auto* p : s.pcm) if (p) linearFree(p);
     for (auto& s : gSounds) if (s.pcm) linearFree(s.pcm);
     ndspExit();
+    // as before init(): it can be started again, with another folder
+    gThread = nullptr;
+    gOk = false;
+    gSounds.clear();
+    for (auto& s : gStreams) s = Stream{};
+    for (auto& v : gVoices) v = Voice{};
 }
 
 const Status& status() {
@@ -369,8 +389,9 @@ int play(int sound, float gain, float pitch, bool loop, float startSec, float en
     v.sound = sound;
     v.handle = gNextHandle++;
     v.gain = gain;
+    v.pan = 0.f;
     v.started = svcGetSystemTick();
-    mix(ch, gain * gMaster);
+    mix(ch, gain * gMaster, 0.f);
     u32 skip = std::min<u32>(s.samples, (u32)(std::max(0.f, startSec) * s.rate));
     std::memset(&v.wb, 0, sizeof v.wb);
     v.wb.data_pcm16 = s.pcm + skip;
@@ -416,10 +437,21 @@ bool playing(int handle) {
 void setGain(int handle, float gain) {
     if (!gOk || !handle) return;
     for (int c = kFirstVoice; c < kChannels; c++)
-        if (gVoices[c].handle == handle) { gVoices[c].gain = gain; mix(c, gain * gMaster); }
+        if (gVoices[c].handle == handle) { gVoices[c].gain = gain; mix(c, gain * gMaster, gVoices[c].pan); }
     LightLock_Lock(&gLock);
     for (auto& s : gStreams)
         if (s.handle == handle) { s.gain = gain; s.gainDirty = true; }
+    LightLock_Unlock(&gLock);
+}
+
+void setPan(int handle, float pan) {
+    if (!gOk || !handle) return;
+    pan = std::clamp(pan, -1.f, 1.f);
+    for (int c = kFirstVoice; c < kChannels; c++)
+        if (gVoices[c].handle == handle) { gVoices[c].pan = pan; mix(c, gVoices[c].gain * gMaster, pan); }
+    LightLock_Lock(&gLock);
+    for (auto& s : gStreams)
+        if (s.handle == handle) { s.pan = pan; s.gainDirty = true; }
     LightLock_Unlock(&gLock);
 }
 
@@ -452,7 +484,7 @@ void stopAll() {
 
 void setMaster(float gain) {
     gMaster = std::clamp(gain, 0.f, 1.f);
-    for (int c = kFirstVoice; c < kChannels; c++) if (gVoices[c].handle) mix(c, gVoices[c].gain * gMaster);
+    for (int c = kFirstVoice; c < kChannels; c++) if (gVoices[c].handle) mix(c, gVoices[c].gain * gMaster, gVoices[c].pan);
     LightLock_Lock(&gLock);
     for (auto& s : gStreams) s.gainDirty = true;
     LightLock_Unlock(&gLock);

@@ -37,6 +37,13 @@ bool Monitor::init() {
     if (texOk_) C3D_TexSetFilter(&tex_, GPU_LINEAR, GPU_LINEAR);
     return buf_ != nullptr;
 }
+Monitor::~Monitor() {
+    for (C2D_Font f : {dot_, receipt_, steel_}) if (f) C2D_FontFree(f);
+    for (C2D_SpriteSheet s : hvSheet_) if (s) C2D_SpriteSheetFree(s);
+    for (C2D_SpriteSheet s : optSheet_) if (s) C2D_SpriteSheetFree(s);
+    if (buf_) C2D_TextBufDelete(buf_);
+    if (texOk_) C3D_TexDelete(&tex_);
+}
 
 // ---------------------------------------------------------------------------------------- framing
 // Straight down over one side of the table, "up" on screen pointing at the dealer. The player's view runs
@@ -1129,11 +1136,11 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
     gfx::Settings& gs = gfx::settings();
     TitleAction act = TitleAction::None;
     // the buttons of each screen (the original's labels; GRAPHICS is ours)
-    static const char* kMain[] = {"START", "OPTIONS", "CREDITS", "EXIT"};
+    static const char* kMain[] = {"START", "MULTIPLAYER", "OPTIONS", "CREDITS", "EXIT"};
     static const char* kSub[] = {"AUDIO/VIDEO", "GRAPHICS", "RESET PROGRESS", "RETURN"};
     static const char* kCred[] = {"RETURN"};
     static const char* kGfx[] = {"ANTI-ALIASING", "SHADOWS", "3D DEPTH", "SPLIT TABLE", "RETURN"};
-    const int counts[5] = {4, 4, 1, 3, 5};
+    const int counts[5] = {5, 4, 1, 3, 5};
     int n = counts[m.screen];
     // the audio / video page (menu.tscn options_audio video, fitted to 320 x 240): the deck at the top with its
     // + and - keys, RETURN below it (the original's two monitors, our graphics presets, are gone: GRAPHICS has
@@ -1172,8 +1179,9 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
         switch (m.screen) {
         case 0:
             if (i == 0) act = TitleAction::Start;
-            else if (i == 1) { m.screen = 1; m.cursor = 0; }
-            else if (i == 2) { m.screen = 2; m.cursor = 0; }
+            else if (i == 1) act = TitleAction::Table;
+            else if (i == 2) { m.screen = 1; m.cursor = 0; }
+            else if (i == 3) { m.screen = 2; m.cursor = 0; }
             else act = TitleAction::Exit;
             break;
         case 1:
@@ -1183,7 +1191,7 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
                 // RESET PROGRESS: a second press confirms
                 if (resetArmed_) { resetArmed_ = false; resetDone_ = 2.f; act = TitleAction::ResetProgress; }
                 else resetArmed_ = true;
-            } else { m.screen = 0; m.cursor = 1; }
+            } else { m.screen = 0; m.cursor = 2; }
             break;
         case 3:
             // OptionsManager.Adjust: 5% a press, clamped
@@ -1195,7 +1203,7 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
             if (i < 4) stepGfx(i, 1);
             else { m.screen = 1; m.cursor = 1; }
             break;
-        default: m.screen = 0; m.cursor = 2; break;
+        default: m.screen = 0; m.cursor = 3; break;
         }
     };
     if (m.enabled) {
@@ -1223,8 +1231,8 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
         }
         if (down & KEY_A) press(m.cursor);
         else if ((down & KEY_B) && m.screen != 0) {
-            int back = m.screen >= 3 ? 1 : 0;
-            m.cursor = m.screen == 3 ? 0 : m.screen == 4 ? 1 : m.screen == 1 ? 1 : 2;
+            int back = m.screen == 3 || m.screen == 4 ? 1 : 0;
+            m.cursor = m.screen == 3 ? 0 : m.screen == 4 ? 1 : m.screen == 1 ? 2 : 3;
             m.screen = back;
             act = TitleAction::Press;
         }
@@ -1234,13 +1242,14 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
     if (resetDone_ > 0.f) resetDone_ -= dt;
 
     (void)bgCam;
-    // the credits' clock (from when the screen opened) and their backdrop: to black over 1.7 s, back at 65.6 -> 70 s
+    // the credits' clock (from when the screen opened) and their backdrop: to black over 1.7 s, back at the end
     static int credLast = -1;
     static float credStart = 0.f;
     if (m.screen == 2 && credLast != 2) credStart = t_;
     credLast = m.screen;
-    const float credT = std::fmod(t_ - credStart, 70.f);
-    const float credBackdrop = credT < 1.7f ? credT / 1.7f : credT < 65.6f ? 1.f : 1.f - (credT - 65.6f) / 4.4f;
+    if (m.screen == 2 && !m.credLoop && t_ - credStart >= m.credLen) { m.screen = 0; m.cursor = 3; credLast = 0; }
+    const float credT = std::fmod(t_ - credStart, m.credLen);
+    const float credBackdrop = credT < 1.7f ? credT / 1.7f : credT < m.credClear ? 1.f : 1.f - (credT - m.credClear) / (m.credLen - m.credClear);
     bool bgOk = bg && titleBg_ && bgBlack < 0.999f;
     C2D_TextBufClear(buf_);
     C2D_TargetClear(gfx::bottomTarget(), rgba(0, 0, 0));
@@ -1265,11 +1274,11 @@ Monitor::TitleAction Monitor::title(TitleMenu& m, const std::vector<std::string>
     };
     if (f > 0.f) {
         if (m.screen == 2) {
-            // "show credits": the list rises from below the screen to past its top over 70 s, looping (the
-            // original's 580 -> -1378 on its 540-line screen)
+            // "show credits": the list rises from below the screen to past its top over the
+            // animation's length (the original's 580 -> -1378 on its 540-line screen)
             float content = 0.f;
             for (const auto& line : credits) content += line.empty() ? 6.f : 13.f;
-            float y = 248.f + (-content - 248.f) * (credT / 70.f);
+            float y = 248.f + (-content - 248.f) * (credT / m.credLen);
             for (const auto& line : credits) {
                 float h = line.empty() ? 6.f : 13.f;
                 if (y > -h && y < 240.f && !line.empty()) {

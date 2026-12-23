@@ -1,5 +1,6 @@
 # Never track game files or anything derived from them
 Game Files/
+update/
 build/
 romfs/
 obj/

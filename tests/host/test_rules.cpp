@@ -6,22 +6,11 @@
 #include <string>
 #include <vector>
 
+#include "check.h"
 #include "game/rules.h"
+#include "game/text.h"
 
 using namespace br::game;
-
-static int g_fail = 0, g_checks = 0;
-static const char* g_test = "";
-#define CHECK(c) do { g_checks++; if (!(c)) { g_fail++; std::printf("  FAIL %s:%d [%s] %s\n", __FILE__, __LINE__, g_test, #c); } } while (0)
-#define CHECK_EQ(a, b) do { g_checks++; auto _a = (a); auto _b = (b); if (!(_a == _b)) { g_fail++; \
-    std::printf("  FAIL %s:%d [%s] %s == %s (%d vs %d)\n", __FILE__, __LINE__, g_test, #a, #b, (int)_a, (int)_b); } } while (0)
-
-static std::vector<std::pair<const char*, std::function<void()>>>& tests() {
-    static std::vector<std::pair<const char*, std::function<void()>>> t;
-    return t;
-}
-struct Reg { Reg(const char* n, std::function<void()> f) { tests().push_back({n, f}); } };
-#define TEST(name) static void name(); static Reg reg_##name(#name, name); static void name()
 
 static const Shell L = Shell::Live, B = Shell::Blank;
 
@@ -260,7 +249,50 @@ TEST(medicine_odds) {
         else CHECK(r.phase() == Phase::PlayerDead);    // 1 - 1 = dead
     }
     float p = heals / (float)n;
-    CHECK(p > 0.37f && p < 0.43f);
+    CHECK(p > 0.47f && p < 0.53f);
+}
+
+TEST(no_handsaw_on_first_load_at_two_health) {
+    int sawsAtTwo = 0, sawsAbove = 0, sawsLater = 0;
+    for (uint32_t seed = 1; seed < 1500; seed++) {
+        Rules r;
+        r.newGame(Mode::DoubleOrNothing, seed);
+        bool two = r.roundDef().startingHealth == 2;
+        for (int round = 0; round < 2; round++) {
+            while (r.phase() == Phase::PlayerGrab) {
+                if (r.itemsLeftToGrab() > 0 && r.grabItem() != Item::None) r.placeItem(r.inventory(Side::Player).firstFree());
+                else r.endGrabbing();
+            }
+            int saws = r.inventory(Side::Player).countOf(Item::Handsaw) + r.inventory(Side::Dealer).countOf(Item::Handsaw);
+            if (round == 0) (two ? sawsAtTwo : sawsAbove) += saws;
+            else if (two) sawsLater += saws;
+            r.devSetShells({B});
+            r.devSetPhase(Phase::PlayerTurn);
+            r.shoot(Target::Opponent);
+            if (r.phase() == Phase::RoundOver) r.startRound();
+        }
+    }
+    CHECK_EQ(sawsAtTwo, 0);
+    CHECK(sawsAbove > 0 && sawsLater > 0);
+}
+
+TEST(text_with_number) {
+    // the same lines from either version's text file
+    const char* path = "build/host/text_test.txt";
+    for (int v = 0; v < 2; v++) {
+        FILE* f = std::fopen(path, "wb");
+        CHECK(f != nullptr);
+        if (!f) return;
+        std::fputs(v ? "LIVEROUNDS|%s LIVE ROUNDS.\nBLANKROUND|%s BLANK.\nMEDICINE DESC|50% CHANCE\n"
+                     : "LIVEROUNDS|LIVE ROUNDS.\nBLANKROUND|BLANK.\nMEDICINE DESC|40% CHANCE\n", f);
+        std::fclose(f);
+        Text t;
+        CHECK(t.load(path));
+        CHECK(t.with("LIVEROUNDS", "3") == "3 LIVE ROUNDS.");
+        CHECK(t.with("BLANKROUND", "") == "BLANK.");
+        CHECK(t("MEDICINE DESC") == "50% CHANCE");
+    }
+    std::remove(path);
 }
 
 TEST(phone_reports_future_shell) {
@@ -270,7 +302,7 @@ TEST(phone_reports_future_shell) {
         r.useItem(0);
         for (auto& e : r.events())
             if (e.type == Ev::PhoneMessage) {
-                CHECK(e.a >= 1 && e.a <= 7);
+                CHECK(e.a >= 1 && e.a <= 6);   // never the eighth: it has no line
                 CHECK(e.shell == r.shells()[e.a]);
             }
     }
@@ -440,6 +472,24 @@ TEST(dealer_steals_with_adrenaline) {
     CHECK(a.kind == DealerAction::UseItem && a.item == Item::Magnifier && a.stolen);
     CHECK_EQ(r.inventory(Side::Player).count(), 0);
     CHECK_EQ(r.inventory(Side::Dealer).count(), 0);
+}
+
+TEST(dealer_medicine_odds) {
+    int heals = 0, n = 4000;
+    for (int i = 0; i < n; i++) {
+        Rules r;
+        r.newGame(Mode::Main, 3000 + i);
+        r.startBatch(1);                       // 4 health at most: the dealer only takes it below that
+        r.devSetShells({L, B, B});
+        r.devSetHealth(Side::Dealer, 2);
+        r.devGiveItem(Side::Dealer, Item::Medicine);
+        r.devSetPhase(Phase::DealerTurn);
+        DealerAction a = r.dealerStep();
+        CHECK(a.item == Item::Medicine);
+        if (r.health(Side::Dealer) > 2) heals++;
+    }
+    float p = heals / (float)n;
+    CHECK(p > 0.47f && p < 0.53f);
 }
 
 TEST(dealer_handsaw_coin_flip) {

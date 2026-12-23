@@ -44,6 +44,9 @@ python -m venv tools/.venv && tools/.venv/Scripts/pip install -r tools/requireme
 make assets && make cia
 ```
 
+Optional: with the v2.2.0 update's files in `local/update/` and Godot 4.5, run `make dump-update pack` between `make assets` and `make cia` for its heaven scene, credits and statue. Without it, those come from v1.2.0.
+MULTIPLAYER on the title (2 to 4 players: bots, local wireless, or [online](server/README.md); only tried on emulated consoles so far) needs `make dump-table pack-table` after that.
+
 `make dev=0 cia` builds a release without the developer tools.
 
 ---

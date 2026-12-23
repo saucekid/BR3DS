@@ -15,9 +15,12 @@ namespace br::game {
 
 // ------------------------------------------------------------------------------------------ basics
 enum class Item : uint8_t {
-    None = 0, Handsaw, Magnifier, Beer, Cigarettes, Handcuffs, Medicine, Phone, Adrenaline, Inverter, Count
+    None = 0, Handsaw, Magnifier, Beer, Cigarettes, Handcuffs, Medicine, Phone, Adrenaline, Inverter, Count,
+    // multiplayer only (table_rules.h); the single-player tables stop at Count
+    Jammer = Count, Remote, TableCount
 };
 constexpr int kItemCount = (int)Item::Count;
+constexpr int kTableItemCount = (int)Item::TableCount;
 const char* itemName(Item it);
 
 enum class Shell : uint8_t { Blank = 0, Live = 1 };
@@ -61,6 +64,8 @@ extern const BatchDef kBatches[kMainBatches];
 
 // How many of each item the item box can hold for one side ("amount_main" / "amount_don").
 int itemPoolMax(Mode mode, Item it);
+
+constexpr float kMedicineHeal = 0.5f;   // expired medicine: chance of +2 rather than -1 (v2.2.0; 0.4 before)
 
 // --------------------------------------------------------------------------------------- events
 // Everything that happened, in order, for the flow layer to present. Drained by takeEvents().
@@ -211,6 +216,7 @@ private:
     void clearItems();
     void loadShells();
     void grabDealerItems();
+    int drawableItems(Side s, Item* out) const;
     void beginPlayerTurn();
     void beginDealerTurn();
     void dealerCuffCheck();

@@ -1,5 +1,7 @@
 #include "engine/scene.h"
 
+#include "engine/busy.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +24,18 @@ int valueWidth(uint16_t vk) {
         case VK_COLOR: return 4;
         default: return 1;
     }
+}
+
+// Godot's cubic interpolation between two keys of an animation (Math::cubic_interpolate_in_time, Barry-Goldman): the
+// keys around them, with their times counted from `a`'s.
+float cubicInTime(float a, float b, float pre, float post, float w, float bT, float preT, float postT) {
+    const float t = bT * w;
+    const float a1 = lerpf(pre, a, preT == 0.f ? 0.f : (t - preT) / -preT);
+    const float a2 = lerpf(a, b, bT == 0.f ? 0.5f : t / bT);
+    const float a3 = lerpf(b, post, postT == bT ? 1.f : (t - bT) / (postT - bT));
+    const float b1 = lerpf(a1, a2, bT == preT ? 0.f : (t - preT) / (bT - preT));
+    const float b2 = lerpf(a2, a3, postT == 0.f ? 1.f : t / postT);
+    return lerpf(b1, b2, bT == 0.f ? 0.5f : t / bT);
 }
 
 // Decompose an affine matrix into Godot-style position / euler YXZ / scale.
@@ -59,12 +73,24 @@ void (*Scene::onDestroy)(const Scene*) = nullptr;
 
 Scene::~Scene() {
     if (onDestroy) onDestroy(this);
-    std::free(data_);
-    if (vblob_) gpuFree(vblob_);
-    if (iblob_) gpuFree(iblob_);
+}
+
+Scene::Data::~Data() {
+    std::free(bytes);
+    if (verts) gpuFree(verts);
+    if (indices) gpuFree(indices);
+}
+
+bool Scene::loadShared(const Scene& from) {
+    if (!from.shared_) return false;
+    shared_ = from.shared_;
+    name_ = from.name_;
+    build();
+    return true;
 }
 
 bool Scene::load(const char* path, std::string* err) {
+    busy();
     auto fail = [&](const char* m) {
         if (err) *err = std::string(m) + ": " + path;
         return false;
@@ -81,10 +107,11 @@ bool Scene::load(const char* path, std::string* err) {
     // The vertices and indices go straight to GPU memory: the heap keeps everything else. The packer writes them
     // as the file's last blocks but the skin attributes; those come up to where the vertices began. (Another layout:
     // the whole file is read and they are copied, as before.)
-    vsize_ = h.verts.count;
-    isize_ = h.indices.count;
-    vblob_ = (uint8_t*)gpuAlloc(vsize_ ? vsize_ : 16);
-    iblob_ = (uint8_t*)gpuAlloc(isize_ ? isize_ : 16);
+    shared_ = std::make_shared<Data>();
+    vsize_ = shared_->vsize = h.verts.count;
+    isize_ = shared_->isize = h.indices.count;
+    vblob_ = shared_->verts = (uint8_t*)gpuAlloc(vsize_ ? vsize_ : 16);
+    iblob_ = shared_->indices = (uint8_t*)gpuAlloc(isize_ ? isize_ : 16);
     if (!vblob_ || !iblob_) { std::fclose(f); return fail("out of GPU memory"); }
     // (in that order, each after the last with at most alignment padding between, the skin attributes ending the file;
     // every other block starts before the vertices)
@@ -94,7 +121,8 @@ bool Scene::load(const char* path, std::string* err) {
     for (const Section* o : {&h.strings, &h.nodes, &h.meshes, &h.surfaces, &h.materials, &h.players, &h.anims, &h.tracks, &h.skins, &h.pool})
         if (o->offset >= h.verts.offset) split = false;
     size_ = split ? (size_t)h.verts.offset + h.skinAttr.count : fileSize;
-    data_ = (uint8_t*)std::malloc(size_ ? size_ : 16);
+    shared_->size = size_;
+    data_ = shared_->bytes = (uint8_t*)std::malloc(size_ ? size_ : 16);
     if (!data_) { std::fclose(f); return fail("out of memory"); }
     std::fseek(f, 0, SEEK_SET);
     bool okRead;
@@ -114,8 +142,16 @@ bool Scene::load(const char* path, std::string* err) {
     }
     std::fclose(f);
     if (!okRead) return fail("short read");
-    hdr_ = (const Header*)data_;
     name_ = path;
+    build();
+    return true;
+}
+
+void Scene::build() {
+    data_ = shared_->bytes; size_ = shared_->size;
+    vblob_ = shared_->verts; vsize_ = shared_->vsize;
+    iblob_ = shared_->indices; isize_ = shared_->isize;
+    hdr_ = (const Header*)data_;
 
     strCount_ = hdr_->strings.count;
     strOffs_ = (const uint32_t*)(data_ + hdr_->strings.offset);
@@ -277,7 +313,6 @@ bool Scene::load(const char* path, std::string* err) {
     }
     dirty_ = true;
     updateTransforms();
-    return true;
 }
 
 void Scene::buildNode(int i) {
@@ -377,6 +412,9 @@ void Scene::readExtra(Node& n) {
             n.volumeDb = f[1];
             n.pitch = f[2];
             n.autoplay = f[3] > 0.5f;
+            n.maxDb = f[4];
+            n.unitSize = f[5];
+            n.bus = str(p[6]);
             break;
         case NT_GPUParticles3D:
             n.pAmount = f[0]; n.pLife = f[1];
@@ -436,7 +474,7 @@ void Scene::play(int p, const std::string& anim, float speed) {
         return;
     }
     ap.current = it->second;
-    ap.time = 0;
+    ap.time = speed < 0.f ? anims_[ap.current].length : 0.f;
     ap.playing = true;
     ap.started = true;
     ap.customSpeed = speed;
@@ -477,16 +515,21 @@ void Scene::update(float dt) {
         bool first = p.started;
         float from, to;
         bool finished = false;
+        const bool back = p.speed * p.customSpeed < 0.f;
         if (first) {
             from = -1e-4f;
-            to = 0.f;
+            to = p.time;
+            if (back) from = to;   // a pose to start from: no events or steps are crossed yet
             p.started = false;
         } else {
             from = p.time;
             to = p.time + dt * p.speed * p.customSpeed;
         }
         uint32_t serial = p.serial;
-        if (to >= a.length && !first) {
+        if (back && to <= 0.f && !first) {
+            if (a.loop && a.length > 0) { while (to < 0.f) to += a.length; from = to; }
+            else { to = 0.f; finished = true; }
+        } else if (to >= a.length && !first) {
             if (a.loop && a.length > 0) {
                 // events up to the end, then wrap
                 for (int t = 0; t < a.trackCount; t++) applyTrack(p, tracks_[a.firstTrack + t], from, a.length, false, false);
@@ -572,8 +615,14 @@ void Scene::applyTrack(AnimPlayer& p, const Track& t, float from, float to, bool
     } else {
         bool discrete = (r.type == TT_VALUE && r.update == 1);
         if (discrete) {
-            // apply only when a key is crossed (or at start)
+            // apply only when a key is crossed (or at start); backwards, what held before the crossed key
             bool crossed = false;
+            if (to < from || (first && to > 0.f)) {
+                uint32_t i = 0;
+                while (i + 1 < r.keyCount && keyT(i + 1) <= to) i++;
+                if (!first && !(i + 1 < r.keyCount && keyT(i + 1) <= from) && !(keyT(i) > to)) return;
+                for (int c = 0; c < w; c++) vals[c] = asF(K[i * t.stride + 2 + c]);
+            } else {
             uint32_t last = 0;
             for (uint32_t i = 0; i < r.keyCount; i++) {
                 float kt = keyT(i);
@@ -581,6 +630,7 @@ void Scene::applyTrack(AnimPlayer& p, const Track& t, float from, float to, bool
             }
             if (!crossed) return;
             for (int c = 0; c < w; c++) vals[c] = asF(K[last * t.stride + 2 + c]);
+            }
         } else {
             auto kv = [&](uint32_t i, int c) { return asF(K[i * t.stride + 2 + c]); };
             if (to <= keyT(0) || r.keyCount == 1) {
@@ -603,6 +653,16 @@ void Scene::applyTrack(AnimPlayer& p, const Track& t, float from, float to, bool
                 } else if (r.valueKind == VK_BOOL || r.valueKind == VK_STRING || r.valueKind == VK_INT) {
                     uint32_t src = f < 0.5f ? k : k + 1;
                     for (int c = 0; c < w; c++) vals[c] = kv(src, c);
+                } else if (r.interp == 2) {
+                    // the keys on either side; at the ends of a looping animation, those across the seam
+                    const Animation& a = anims_[p.current];
+                    const bool wrap = a.loop == 1 && r.loopWrap;
+                    const uint32_t last = r.keyCount - 1;
+                    const uint32_t pre = k > 0 ? k - 1 : wrap ? last : 0;
+                    const uint32_t post = k + 2 <= last ? k + 2 : wrap ? 0 : last;
+                    const float preT = keyT(pre) - t0 - (pre > k ? a.length : 0.f);
+                    const float postT = keyT(post) - t0 + (post <= k ? a.length : 0.f);
+                    for (int c = 0; c < w; c++) vals[c] = cubicInTime(kv(k, c), kv(k + 1, c), kv(pre, c), kv(post, c), f, t1 - t0, preT, postT);
                 } else {
                     for (int c = 0; c < w; c++) vals[c] = lerpf(kv(k, c), kv(k + 1, c), f);
                 }
@@ -652,6 +712,11 @@ void Scene::applyTrack(AnimPlayer& p, const Track& t, float from, float to, bool
         case P_surf0_albedo:
             if (n.mesh >= 0 && meshes_[n.mesh].surfaceCount > 0) {
                 if (Material* m = mat(surfaces_[meshes_[n.mesh].firstSurface].material)) m->albedo = col;
+            }
+            break;
+        case P_surf0_uv1_offset:
+            if (n.mesh >= 0 && meshes_[n.mesh].surfaceCount > 0) {
+                if (Material* m = mat(surfaces_[meshes_[n.mesh].firstSurface].material)) { m->uvOffset[0] = vals[0]; m->uvOffset[1] = vals[1]; }
             }
             break;
         case P_nodemat_albedo: if (Material* m = mat(r.bone)) m->albedo = col; break;

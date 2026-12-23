@@ -17,6 +17,8 @@ const char* itemName(Item it) {
     case Item::Phone: return "burner phone";
     case Item::Adrenaline: return "adrenaline";
     case Item::Inverter: return "inverter";
+    case Item::Jammer: return "jammer";
+    case Item::Remote: return "remote";
     default: return "none";
     }
 }
@@ -188,14 +190,23 @@ void Rules::startRound() {
 }
 
 // ------------------------------------------------------------------------------------ item grabbing
+// The item types this side can still draw (`out` holds kItemCount); returns how many.
+int Rules::drawableItems(Side s, Item* out) const {
+    // v2.2.0: no handsaw on the first load of a set that starts at 2 health (one sawn live shell would end it)
+    bool noSaw = round_ == 0 && rounds_[0].startingHealth == 2;
+    int n = 0;
+    for (int i = 1; i < kItemCount; i++) {
+        if (noSaw && (Item)i == Item::Handsaw) continue;
+        int mx = itemPoolMax(mode_, (Item)i);
+        if (mx != 0 && amount_[(int)s][i] != mx) out[n++] = (Item)i;
+    }
+    return n;
+}
+
 Item Rules::grabItem() {
     if (phase_ != Phase::PlayerGrab || grabLeft_ <= 0 || held_ != Item::None) return Item::None;
     Item pick[kItemCount];
-    int n = 0;
-    for (int i = 1; i < kItemCount; i++) {
-        int mx = itemPoolMax(mode_, (Item)i);
-        if (mx != 0 && amount_[0][i] != mx) pick[n++] = (Item)i;
-    }
+    int n = drawableItems(Side::Player, pick);
     if (n == 0) { grabLeft_ = 0; return Item::None; }
     Item it = pick[rng.range(0, n - 1)];
     grabLeft_--;
@@ -236,11 +247,7 @@ void Rules::grabDealerItems() {
     for (int k = 0; k < rounds_[round_].itemsToGrab; k++) {
         if (inv_[1].count() >= kGridSlots) continue;
         Item pick[kItemCount];
-        int n = 0;
-        for (int i = 1; i < kItemCount; i++) {
-            int mx = itemPoolMax(mode_, (Item)i);
-            if (mx != 0 && amount_[1][i] != mx) pick[n++] = (Item)i;
-        }
+        int n = drawableItems(Side::Dealer, pick);
         if (n == 0) break;
         Item it = pick[rng.range(0, n - 1)];
         amount_[1][(int)it]++;
@@ -421,8 +428,8 @@ void Rules::applyItem(Side user, Item it) {
         sawOff(user);
         break;
     case Item::Medicine: {
-        // 40% +2, otherwise -1 (the player can kill themself with it)
-        bool heal = rng.unit() < 0.4f;
+        // +2 or -1 (the player can kill themself with it)
+        bool heal = rng.unit() < kMedicineHeal;
         if (forceMed_ >= 0) { heal = forceMed_ == 1; forceMed_ = -1; }   // dev / tests
         emit(Ev::MedicineRoll, user, Item::None, Shell::Blank, heal ? 1 : 0);
         if (heal) {
@@ -443,7 +450,7 @@ void Rules::applyItem(Side user, Item it) {
             emit(Ev::PhoneMessage, user, Item::None, Shell::Blank, -1);
         } else {
             int idx = rng.range(1, len - 1);
-            if (idx == 8) idx = 7;
+            if (idx >= 7) idx--;   // v2.2.0: there is no line for the eighth shell, so it tells the seventh
             emit(Ev::PhoneMessage, user, Item::None, shells_[idx], idx);
         }
         break;

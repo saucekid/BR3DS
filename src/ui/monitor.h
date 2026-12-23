@@ -22,6 +22,7 @@ public:
     // the grid slot being read with the stylus (kGridSlots: the shotgun), or -1: the top screen shows its name
     int touchSlot() const { return pressGun_ ? 8 : pressSlot_; }
     bool init();
+    ~Monitor();   // its fonts, sheets and texture go with it
     // Frames the two top-down views from the table layout (after the flow is initialised).
     void buildViews(const game::Flow& flow);
     // Touch -> the flow's input. Call once per frame before Flow::update.
@@ -41,8 +42,12 @@ public:
         float volume = 1.f;    // 0..1, steps of 0.1 as the original's slider
         float fade = 0.f;      // buttons fade in with the splash
         bool enabled = false;  // after the splash
+        // "show credits": its length, when the backdrop starts to clear, and whether it starts over (v1.2.0) or
+        // goes back to the main screen (v2.2.0's ReturnToLastScreen)
+        float credLen = 70.f, credClear = 65.6f;
+        bool credLoop = true;
     };
-    enum class TitleAction { None, Start, StartDouble, Exit, Volume, Settings, Move, Press, ResetProgress };
+    enum class TitleAction { None, Start, StartDouble, Table, Exit, Volume, Settings, Move, Press, ResetProgress };
     // Input (D-pad/A/B and touch) and drawing of the bottom screen on the title. Returns what happened.
     // bg/bgCam: the menu scene seen just below the top screen's view (the shells fall through both)
     TitleAction title(TitleMenu& m, const std::vector<std::string>& credits, u32 down, float dt, const char* devLine,

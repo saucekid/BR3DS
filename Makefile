@@ -16,9 +16,11 @@ TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
 
 dev		?=	1
+# the online server the game offers from the start (server/README.md); local/relay.txt keeps yours out of the repo
+relay	?=	$(shell cat $(or $(TOPDIR),.)/local/relay.txt 2>/dev/null | tr -cd 'A-Za-z0-9.:/_-')
 TARGET		:=	br3ds
 BUILD		:=	obj
-SOURCES		:=	src src/engine src/gfx src/audio src/game src/ui src/platform src/dev
+SOURCES		:=	src src/engine src/gfx src/audio src/game src/net src/ui src/platform src/dev
 DATA		:=	data
 INCLUDES	:=	src
 GRAPHICS	:=	gfx
@@ -38,7 +40,7 @@ RSF		:=	meta/br3ds.rsf
 
 ARCH	:=	-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 CFLAGS	:=	-g -Wall -O2 -mword-relocations -ffunction-sections -fdata-sections $(ARCH)
-CFLAGS	+=	$(INCLUDE) -D__3DS__ $(if $(filter 1,$(dev)),-DBR3DS_DEV=1,)
+CFLAGS	+=	$(INCLUDE) -D__3DS__ $(if $(filter 1,$(dev)),-DBR3DS_DEV=1,) $(if $(strip $(relay)),-DBR3DS_RELAY='"$(strip $(relay))"',)
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++20 -Wno-psabi
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--gc-sections
@@ -72,9 +74,11 @@ ifneq ($(ROMFS),)
 	export _3DSXFLAGS += --romfs=$(CURDIR)/$(ROMFS)
 endif
 
-.PHONY: all clean cia assets dump pack host test banner
+.PHONY: all clean cia assets dump dump-update dump-table pack pack-table host test test-relay banner wireless
 
 all: $(BUILD) $(DEPSDIR)
+	@# newly packed assets: the .3dsx carries them but only depends on the .elf, so that counts as new too
+	@if [ -n "$(ROMFS)" ] && [ -f $(TARGET).elf ] && [ -f $(TARGET).3dsx ] && [ -n "$$(find $(ROMFS) -type f -newer $(TARGET).3dsx -print -quit)" ]; then touch $(TARGET).elf; fi
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 cia: all
@@ -87,6 +91,18 @@ cia: all
 # 3) pack to romfs/. See docs/formats.md.
 dump:
 	@bash tools/dump.sh "$(GAME_DIR)" "$(GODOT)"
+# Optional, after dump: heaven, the credits and the statue of the game's v2.2.0 update. UPDATE_RAW is its unpacked
+# package and UPDATE_DIR the same converted to a project; its models need a Godot 4.5 or newer.
+UPDATE_RAW	?=	local/update/raw
+UPDATE_DIR	?=	local/update/project
+GODOT45		?=	/c/Users/$(notdir $(HOME))/Downloads/Godot_v4.5-stable_win64.exe/Godot_v4.5-stable_win64_console.exe
+dump-update:
+	@bash tools/dump_update.sh "$(UPDATE_RAW)" "$(UPDATE_DIR)" "$(GODOT45)"
+# Optional, after dump-update: the multiplayer table (romfs/table)
+dump-table:
+	@bash tools/dump_table.sh "$(UPDATE_DIR)" "$(GODOT45)"
+pack-table:
+	@"$(PYTHON)" -I tools/pack_table.py build/dumpmp/scenes "$(UPDATE_DIR)" romfs
 pack:
 	@rm -rf romfs/scenes
 	@"$(PYTHON)" -I tools/pack.py build/dump/scenes "$(GAME_DIR)" romfs main menu heaven shell "shell ejection_player" \
@@ -112,10 +128,19 @@ banner:
 		echo "banner: 3D (flat logo, racking shotgun; BANNER3D=0 for the 2D one)"; \
 	else "$(BANNERTOOL)" makebanner -i build/meta/banner.png -a build/meta/banner.wav -o build/meta/banner.bnr; fi
 
+# A small app that checks local play between consoles (tools/wireless), into build/wireless
+wireless:
+	@$(MAKE) --no-print-directory -C tools/wireless MAKEROM="$(MAKEROM)"
+
 # Host (PC) tests for the game rules, built with MSVC (tools/host_build.cmd). Usage: make test [only=name]
 test:
-	@cmd.exe //c "tools\\host_build.cmd build\\host\\test_rules.exe tests\\host\\test_rules.cpp src\\game\\rules.cpp src\\game\\dealer_ai.cpp" >/dev/null
+	@cmd.exe //c "tools\\host_build.cmd build\\host\\test_rules.exe tests\\host\\test_rules.cpp tests\\host\\test_table.cpp tests\\host\\test_net.cpp tests\\host\\test_anim.cpp src\\engine\\scene.cpp src\\game\\table_rules.cpp src\\game\\table_view.cpp src\\game\\table_flow.cpp src\\game\\table_show.cpp src\\game\\table_ends.cpp src\\game\\table_bots.cpp src\\game\\table_session.cpp src\\game\\lobby_room.cpp src\\net\\tcp.cpp src\\net\\tcp_link.cpp tests\\host\\test_session.cpp tests\\host\\test_flow.cpp src\\game\\lobby.cpp tests\\host\\test_lobby.cpp src\\net\\channel.cpp src\\net\\protocol.cpp src\\net\\host.cpp src\\net\\client.cpp src\\game\\rules.cpp src\\game\\dealer_ai.cpp" >/dev/null
 	@./build/host/test_rules.exe $(only)
+
+# The online relay (server/relay.py), over real connections on this PC
+test-relay:
+	@"$(PYTHON)" -I tests/server/test_relay.py
+	@if command -v node >/dev/null; then node tests/server/hub_clock.mjs; fi
 
 $(BUILD):
 	@mkdir -p $@
@@ -126,8 +151,11 @@ clean:
 
 else
 
+# another dev= or relay= than last time: compile again
+$(shell echo '$(dev) $(strip $(relay))' > flags.new; if cmp -s flags.new flags; then rm flags.new; else mv flags.new flags; fi)
+
 $(OUTPUT).3dsx	:	$(OUTPUT).elf $(_3DSXDEPS)
-$(OFILES_SOURCES) : $(HFILES)
+$(OFILES_SOURCES) : $(HFILES) flags
 $(OUTPUT).elf	:	$(OFILES)
 
 %.bin.o	%_bin.h :	%.bin

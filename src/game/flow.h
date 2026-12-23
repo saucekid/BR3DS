@@ -227,6 +227,7 @@ public:
     int signatureMachineNode() const { return nMachine_; }
     int signaturePunched() const { return punched_; }
     const std::string& playerName() const { return name_; }
+    void devName(const std::string& s) { name_ = s; }
     // DEALER / YOU: fade-in (0..1) and the brightness of each (0 you, 1 dealer; 0.4 .. 1.0)
     float decisionFade() const { return textFade_; }
     float decisionTint(int k) const { return textTint_[k & 1]; }   // how the item sits on the table (player's first slot)
@@ -318,6 +319,7 @@ private:
     float unlockT_ = -1.f, unlockFadeT_ = -1.f, unlockFade_ = 1.f;   // the double or nothing unlock line
     int unlockTyped_ = 0;
     float fireT_[6] = {-1, -1, -1, -1, -1, -1};
+    std::string endStat_[5];   // the stats' figures
     std::string endLine_[7];   // 0..5 the stats, 6 congratulations
     void endFade(float from, float to, float dur) { endBlackFrom_ = from; endBlackTo_ = to; endBlackDur_ = dur; endBlackT_ = 0.f; endBlack_ = from; }
 
@@ -521,6 +523,8 @@ private:
     float indicatorT_ = -1.f;
     int indicatorLives_ = 0, indicatorTotal_ = 0, indicatorDone_ = 0;
     bool revivalClicks_ = false;
+    void restPose(int player);   // its RESET pose, and nothing left playing on it
+    void clearRunState();
     void sfxStop(const char* node) { sounds_.push_back({node, 1.f, -1, true}); }
     void sfxFade(const char* node, float to, float dur) { sounds_.push_back({node, 1.f, -1, false, to, dur}); }   // SpeakerController.FadeIn / FadeOut
     float timeScale_ = 1.f, slowT_ = -1.f, slowPitch_ = 1.f;
@@ -532,6 +536,9 @@ private:
     // SignatureManager: the release of liability, once per boot (the original keeps it in the save)
     bool signed_ = false;
     std::string name_;
+    Scene* statueScene_ = nullptr;   // v2.2.0: signed "vellon", a statue stands where a cup was
+    int nStatueCup_ = -1;
+    void syncStatue();
     char letters_[6] = {};
     int marker_ = 0, punched_ = 0;
     bool machineOn_ = false;

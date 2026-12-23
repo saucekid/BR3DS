@@ -34,7 +34,7 @@ PROPS = ["unknown", "position", "rotation", "scale", "visible", "light_energy", 
     "environment:adjustment_brightness", "environment:adjustment_contrast", "text",
     "rotation:x", "rotation:y", "rotation:z", "position:x", "position:y", "position:z",
     "environment:adjustment_saturation", "visible_ratio", "light_color", "quaternion",
-    "nodemat:albedo_color"]
+    "nodemat:albedo_color", "mesh:surface_0/material:uv1_offset"]
 PROP = {p: i for i, p in enumerate(PROPS)}
 
 # value kinds stored in keys
@@ -45,7 +45,10 @@ NF_VISIBLE, NF_TOP_LEVEL, NF_HAS_MATRIX = 1, 2, 4
 # material flags
 MF_UNSHADED, MF_ALPHA, MF_SCISSOR, MF_CULL_NONE, MF_CULL_FRONT, MF_EMISSION, MF_ADD, MF_BILLBOARD, \
     MF_NEAREST, MF_CLAMP, MF_DEPTH_PREPASS, MF_NO_DEPTH, MF_ALPHA_HASH, MF_SHADER, MF_GLOSSY = [1 << i for i in range(15)]
+MF_BAKED = 1 << 16   # MF_SPECULAR (1 << 15) is the renderer's own
 
+with open(__file__, "rb") as _f:
+    SELF = _f.read()   # as it is now running: changed on disk meanwhile, old results would be kept under the new name
 TEX_MAX = 256          # max texture edge on 3DS (hero textures may go to 512)
 TEX_HERO = 512
 # Godot's post-process saturation (0.26 in main) can't run in the PICA combiner together with the
@@ -155,6 +158,9 @@ def euler_yxz(m):
 
 
 # ---------------------------------------------------------------------------------------- packer
+STATUE = "vellon statue1"   # its node in the update's main.tscn
+
+
 class Packer:
     def __init__(self, game_dir, romfs, dump_dir, budget):
         self.game = game_dir
@@ -169,6 +175,13 @@ class Packer:
         self.mask_tex = set()  # glowing display shapes and label text: white + alpha, sharp format
         self.snd_jobs = {}
         self.stats = {}
+        # the v2.2.0 update's scenes (tools/dump_update.sh), when they were dumped
+        up = os.path.join(dump_dir, "..", "..", "dump220", "scenes")
+        self.update = up if os.path.isfile(os.path.join(up, "main.json")) else None
+
+    def scene_dump(self, name):
+        """The dump a scene is read from: the update's for the ones the port takes from it."""
+        return self.update if self.update and name in ("heaven", "statue") else self.dump
 
     # ---- textures (shared across scenes, keyed by source) ----
     def texture(self, t, emb_dir):
@@ -176,7 +189,10 @@ class Packer:
             return -1, False
         src = None
         p = t.get("path", "")
-        if t.get("embedded_png"):
+        own = os.path.join(self.game, p[6:]) if p.startswith("res://") and "::" not in p else None
+        if t.get("embedded_png") and self.update and emb_dir.startswith(self.update) and own and os.path.isfile(own):
+            src = own   # a texture both versions have: once in the romfs
+        elif t.get("embedded_png"):
             src = os.path.join(emb_dir, t["embedded_png"])
             if any(k in t.get("load_path", "") for k in ("defib charge",)):
                 self.sharp_src.add(os.path.normcase(os.path.abspath(src)))
@@ -191,6 +207,18 @@ class Packer:
         if key not in self.tex_jobs:
             tid = len(self.tex_jobs)
             self.tex_jobs[key] = {"id": tid, "src": src, "w": t.get("w", 0), "h": t.get("h", 0), "sat": sat}
+            if t.get("shape"):
+                self.tex_jobs[key]["shape"] = True
+            if t.get("icon"):
+                self.tex_jobs[key]["icon"] = True
+            if t.get("picture"):   # shown as it is: a finished frame of the original's
+                self.tex_jobs[key].update(sat=1.0, edge=1024, gain=1.0)
+            name = p + "|" + t.get("load_path", "")
+            for part, edge, *gain in getattr(self, "true_colour", ()):
+                if part in name:
+                    self.tex_jobs[key]["edge"] = edge
+                    if gain:
+                        self.tex_jobs[key]["gain"] = gain[0]
         return self.tex_jobs[key]["id"], True
 
     def sound(self, a):
@@ -212,12 +240,28 @@ class Packer:
         return self.snd_jobs[key]["id"]
 
     # ---- one scene ----
-    def pack_scene(self, name):
-        with open(os.path.join(self.dump, name + ".json"), encoding="utf-8") as f:
+    def read_dump(self, name):
+        """The scene's dump, its binary arrays and its folder (tools/pack_table.py cuts the multiplayer scenes down here)."""
+        src_dump = self.scene_dump(name)
+        whole = "main" if name == "statue" else name
+        with open(os.path.join(src_dump, whole + ".json"), encoding="utf-8") as f:
             D = json.load(f)
-        with open(os.path.join(self.dump, name + ".bin"), "rb") as f:
+        with open(os.path.join(src_dump, whole + ".bin"), "rb") as f:
             BIN = f.read()
-        emb_dir = os.path.join(self.dump, "embedded")
+        if name == "statue":
+            # StatueManager's statue, out of the update's main scene: placed as a prop, in table coordinates
+            keep = [n for n in D["nodes"] if n["path"] == STATUE or n["path"].startswith(STATUE + "/")]
+            new = {n["path"]: i for i, n in enumerate(keep)}
+            for n in keep:
+                n["parent"] = new.get(n["path"].rpartition("/")[0], -1)
+                n["children"] = [i for i, c in enumerate(keep) if c["path"].rpartition("/")[0] == n["path"]]
+            keep[0]["visible"] = True
+            D["nodes"], D["script_vars"] = keep, {}
+        return D, BIN, src_dump
+
+    def pack_scene(self, name):
+        D, BIN, src_dump = self.read_dump(name)
+        emb_dir = os.path.join(src_dump, "embedded")
         R = D["resources"]
         N = D["nodes"]
         S = Strings()
@@ -302,6 +346,9 @@ class Packer:
                     fl |= MF_NO_DEPTH
                 if (m.get("roughness", 1.0) or 0) < 0.1 and not m.get("albedo_texture"):
                     fl |= MF_GLOSSY
+                if "baked" in m:
+                    fl |= MF_BAKED   # its corners carry their light (table_outside.py), over this scale; 0: a finished picture
+                    rec["emis_e"] = m["baked"]
                 rec["flags"] = fl
                 rec["albedo"] = desat(m.get("albedo_color") or [1, 1, 1, 1], getattr(self, "tex_sat", TEX_SATURATION))
                 rec["tex"] = tex(m.get("albedo_texture"))
@@ -370,7 +417,8 @@ class Packer:
                     bones = arr(s, "bones", np.int32, bpv)[:, :4]
                     weights = arr(s, "weights", np.float32, bpv)[:, :4]
                 tri_in += len(idx) // 3
-                idx = self.simplify(idx, pos, nrm, uv, node_path)
+                idx, pos, nrm, uv = self.reduce(idx, pos, nrm, uv, node_path)
+                nv = len(pos)
                 tri_out += len(idx) // 3
                 # compact unused vertices
                 used = np.unique(idx)
@@ -385,6 +433,8 @@ class Packer:
                 vtx = np.zeros(len(used), dtype=[("p", "<f4", 3), ("n", "i1", 4), ("t", "<f4", 2)])
                 vtx["p"] = pos
                 vtx["n"][:, :3] = n8
+                if "share" in s:   # MF_BAKED: how much of the corner's light comes from the lamp that flickers
+                    vtx["n"][:, 3] = np.round(np.asarray(s["share"])[used] * 127).astype(np.int8)
                 vtx["t"] = uv
                 while len(vblob) % 16:
                     vblob.append(0)
@@ -733,6 +783,10 @@ class Packer:
         meshes.append({"first": first, "count": 1, "aabb": list(pos.min(0)) + list(pos.max(0))})
         return len(meshes) - 1, mi
 
+    def reduce(self, idx, pos, nrm, uv, node_path):
+        """The surface cut to its budget; the table's packer may make new vertices for it."""
+        return self.simplify(idx, pos, nrm, uv, node_path), pos, nrm, uv
+
     def simplify(self, idx, pos, nrm, uv, node_path):
         ntri = len(idx) // 3
         target = self.budget.target(node_path, ntri)
@@ -871,6 +925,25 @@ class Packer:
             f.write(hdr + bytes(body))
 
     # ---------------------------------------------------------------- textures
+    # Converted files are kept in <dump>/convcache, named by everything that decides their bytes: the source's
+    # contents, the job's settings, the converter and this script. A re-pack after a change to a scene or a mesh
+    # budget then converts only what is new.
+    def cache_name(self, src, tool, *settings):
+        h = hashlib.sha256(SELF)
+        st = os.stat(tool)
+        h.update(repr((os.path.abspath(tool), st.st_size, st.st_mtime_ns, np.__version__, settings)).encode())
+        with open(src, "rb") as f:
+            h.update(f.read())
+        return os.path.join(self.dump, "convcache", h.hexdigest())
+
+    @staticmethod
+    def cache_put(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)   # whole or not at all: an interrupted run leaves no half file behind
+
     def build_textures(self, tex3ds, workers=8):
         from PIL import Image
         from concurrent.futures import ThreadPoolExecutor
@@ -881,19 +954,34 @@ class Packer:
         meta = []
         def one(job):
             src = job["src"]
+            dst = os.path.join(out_dir, "%d.t3x" % job["id"])
+            kept = self.cache_name(src, tex3ds, "tex", os.path.relpath(src, self.game), job.get("sat"),
+                                   job["id"] in self.hero_tex, job["id"] in self.mask_tex, job["id"] in self.nomip_tex,
+                                   os.path.normcase(os.path.abspath(src)) in self.sharp_src,
+                                   *(["true colour", job["edge"], job.get("gain", getattr(self, "true_gain", 1.0))] if "edge" in job else []),
+                                   *(["shape"] if "shape" in job else []), *(["icon2"] if "icon" in job else []))
+            if os.path.exists(kept + ".json"):
+                shutil.copyfile(kept + ".t3x", dst)
+                with open(kept + ".json", encoding="utf-8") as f:
+                    return dict(json.load(f), id=job["id"])
             im = Image.open(src)
+            if "shape" in job:   # a lamp's texture: only where it is lit, its colour is the material's
+                im = Image.merge("RGB", [im.convert("RGB").getchannel(1)] * 3)
             has_alpha = im.mode in ("RGBA", "LA", "P") and (im.convert("RGBA").getextrema()[3][0] < 250)
             im = im.convert("RGBA" if has_alpha else "RGB")
             w, h = im.size
             doc = any(k in src.replace("\\", "/") for k in DOC_TEX)
             paper = any(k in src.replace("\\", "/") for k in PAPER_TEX)
-            limit = 1024 if doc or paper else TEX_HERO if job["id"] in self.hero_tex else TEX_MAX
+            limit = 1024 if doc or paper else job["edge"] if "edge" in job else TEX_HERO if job["id"] in self.hero_tex else TEX_MAX
             def p2(x):
                 v = 8
                 while v < x and v < limit:
                     v *= 2
                 return v
             tw, th = p2(w), p2(h)
+            if "icon" in job:   # a lit symbol, drawn by its alpha alone: 4 bits a pixel at the original's size or above it
+                limit = 512
+                tw, th = max(128, p2(w)), max(128, p2(h))
             if doc or paper:   # printed paper: keep its aspect, no wider than 512
                 tw = min(tw, 512)
             if paper:   # seen for 3 s, never taller on screen than the top screen's 240 lines: 256 x 512 is plenty
@@ -944,6 +1032,10 @@ class Packer:
                 mean = rgb.mean(axis=2, keepdims=True)
                 a[..., :3] = mean + (rgb - mean) * job.get("sat", TEX_SATURATION)
                 im = Image.fromarray(np.clip(a + 0.5, 0, 255).astype(np.uint8), im.mode)
+            if "edge" in job and job.get("gain", getattr(self, "true_gain", 1.0)) != 1.0:
+                a = np.asarray(im).astype(np.float32)
+                a[..., :3] *= self.true_gain
+                im = Image.fromarray(np.clip(a + 0.5, 0, 255).astype(np.uint8), im.mode)
             png = os.path.join(tmp, "%d.png" % job["id"])
             im.save(png)
             fmt = "etc1a4" if has_alpha else "etc1"
@@ -958,14 +1050,21 @@ class Packer:
                 fmt = "rgba4"   # one colour, hard alpha: 4 bits a channel lose nothing
             if mask:
                 fmt = "la4"   # white with alpha: no ETC block artefacts on thin glyphs
-            dst = os.path.join(out_dir, "%d.t3x" % job["id"])
+            if "edge" in job and not has_alpha:
+                fmt = "rgb8"
             nomip = sharp or job["id"] in self.nomip_tex   # counter icons and text: no blurred mips
-            mip = [] if nomip else ["-m", "box" if doc or paper else "lanczos"]
+            # plain averages, as Godot makes its own: tex3ds's "lanczos" runs past black and white and wraps around there, which
+            # put white rims and holes into every smaller size of a texture with hard edges
+            mip = [] if nomip else ["-m", "box"]
             r = subprocess.run([tex3ds, "-f", fmt] + mip + ["-z", "none", "-o", dst, png],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 raise SystemExit("tex3ds failed on %s: %s" % (src, r.stderr))
-            return {"id": job["id"], "w": tw, "h": th, "alpha": has_alpha, "fmt": fmt, "src": os.path.relpath(src, self.game)}
+            m = {"id": job["id"], "w": tw, "h": th, "alpha": bool(has_alpha), "fmt": fmt, "src": os.path.relpath(src, self.game)}
+            with open(dst, "rb") as f:
+                self.cache_put(kept + ".t3x", f.read())
+            self.cache_put(kept + ".json", json.dumps(m).encode("utf-8"))   # last: it marks the pair complete
+            return m
         jobs = sorted(self.tex_jobs.values(), key=lambda j: j["id"])
         with ThreadPoolExecutor(workers) as ex:
             meta = list(ex.map(one, jobs))
@@ -990,9 +1089,15 @@ class Packer:
             else:
                 dst = os.path.join(sfx, "%d.pcm" % job["id"])
                 cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", job["src"], "-ac", "1", "-ar", "32000", "-f", "s16le", dst]
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode != 0:
-                raise SystemExit("ffmpeg failed on %s: %s" % (job["src"], r.stderr))
+            kept = self.cache_name(job["src"], ffmpeg, "snd", cmd[3:5] + cmd[6:-1])
+            if os.path.exists(kept):
+                shutil.copyfile(kept, dst)
+            else:
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise SystemExit("ffmpeg failed on %s: %s" % (job["src"], r.stderr))
+                with open(dst, "rb") as f:
+                    self.cache_put(kept, f.read())
             return (job["id"], 1 if stream else 0, 1 if job["loop"] else 0, job["loop_offset"], L, job["res"])
         jobs = sorted(self.snd_jobs.values(), key=lambda j: j["id"])
         with ThreadPoolExecutor(workers) as ex:
@@ -1165,6 +1270,50 @@ def export_ui(game_dir, romfs, tex3ds, dump_dir):
     print("ui: fonts + charge symbol + smoke + options")
 
 
+def export_credits(pk, romfs):
+    """romfs/data/credits.txt: the credits screen's text, top to bottom. Its first line is "scroll <s> <fade s>
+    <loops>" from the "show credits" animation (length, when the backdrop starts to clear)."""
+    os.makedirs(os.path.join(romfs, "data"), exist_ok=True)
+    d = pk.update or pk.dump
+    with open(os.path.join(d, "menu.json"), encoding="utf-8") as f:
+        N = json.load(f)["nodes"]
+    words = {}
+    tp = os.path.join(pk.dump, "..", "data", "text_EN.txt")
+    if os.path.isfile(tp):
+        for line in open(tp, encoding="utf-8"):
+            k, bar, v = line.rstrip("\r\n").partition("|")
+            if bar:
+                words[k] = v.replace("\\n", "\n")
+    rows, length, fade, loop = [], 70.0, 65.6, 1
+    for i, n in enumerate(N):
+        if n["path"].endswith("/animator_credits"):
+            a = n["anim"]["animations"]["show credits"]
+            length, loop = a["length"], 1 if a["loop"] else 0
+            for t in a["tracks"]:
+                if t["path"].endswith("credits backdrop:color"):
+                    fade = t["keys"][-2]["t"]
+        if "/credits/credits move parent/" not in n["path"]:
+            continue
+        y = n["rect"][1]
+        if n["type"] == "Label":
+            L = n["label"]
+            text = L.get("tr") or L["text"]
+            rows.append((round(y, -1), i, words.get(L["text"], text) if text == L["text"] else text))
+        elif n["type"] == "TextureRect":   # the logos, by name: "logo_arcus key", "critical reflex_logo"
+            rows.append((round(y, -1), i, n["name"].replace("logo", "").replace("_", "").strip()))
+    out = []
+    for _, _, text in sorted(rows):
+        block = text.strip("\n").split("\n")
+        if out:
+            out.append("")
+        for line in block:
+            if line.strip() or (out and out[-1]):   # one blank line at most: the labels are padded with them
+                out.append(line.strip().upper())
+    with open(os.path.join(romfs, "data", "credits.txt"), "w", encoding="utf-8", newline="\n") as f:
+        f.write("scroll %.1f %.1f %d\n" % (length, fade, loop) + "\n".join(out) + "\n")
+    print("credits:", len(out), "lines,", "v2.2.0" if pk.update else "v1.2.0")
+
+
 def export_layout(game_dir, romfs, extra=None):
     import re
     path = os.path.join(game_dir, "scenes", "main.tscn")
@@ -1273,6 +1422,9 @@ def main():
     if not ffmpeg:
         raise SystemExit("ffmpeg not found: install it (winget install Gyan.FFmpeg) or put it on PATH")
     pk = Packer(game_dir, romfs, dump_dir, Budget(keep=HERO))
+    if pk.update:
+        scenes = scenes + ["statue"]
+    export_credits(pk, romfs)
     for s in scenes:
         # the title's environment desaturates harder than the table's (0.36, white light: nothing to
         # take it from at runtime), so its textures are graded to it directly

@@ -4,6 +4,7 @@
 // Portable C++ (no 3DS dependency) so the host test build can run the same game flow.
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -76,8 +77,9 @@ struct Node {
     int boneIdx = -1;
     // Audio player
     int sound = -1;
-    float volumeDb = 0, pitch = 1;
+    float volumeDb = 0, pitch = 1, maxDb = 3, unitSize = 10;
     bool autoplay = false;
+    const char* bus = "";
     // Control rect (960x540 space)
     float rect[4] = {0, 0, 0, 0};
     float fontSize = 16;
@@ -162,6 +164,9 @@ public:
     // called as any scene is destroyed, before its data goes: the renderer drops what it keeps per scene
     static void (*onDestroy)(const Scene*);
     bool load(const char* path, std::string* err = nullptr);
+    // Another copy of a loaded scene: its own nodes, materials and players over the same file data and vertices
+    // (the four seats of the multiplayer table).
+    bool loadShared(const Scene& from);
     const char* str(uint32_t i) const { return i < strCount_ ? strBase_ + strOffs_[i] : ""; }
 
     // lookups
@@ -174,6 +179,7 @@ public:
     // animation
     int playerAt(int node) const;                     // AnimationPlayer index for a node, or -1
     int player(const std::string& path) const { int n = find(path); return n >= 0 ? playerAt(n) : -1; }
+    // a negative speed plays it backwards from its end (Godot's play(name, -1, -speed, true))
     void play(int player, const std::string& anim, float speed = 1.f);
     void stop(int player);
     bool isPlaying(int player) const;
@@ -210,6 +216,7 @@ public:
 
     // resources
     std::vector<Material>& materials() { return materials_; }
+    const std::vector<Material>& materials() const { return materials_; }
     const std::vector<Mesh>& meshes() const { return meshes_; }
     const std::vector<Surface>& surfaces() const { return surfaces_; }
     const std::vector<Skin>& skins() const { return skins_; }
@@ -250,6 +257,15 @@ public:
     std::string scriptOf(int node) const;
 
 private:
+    // the file's bytes, vertices and indices; the last scene using them frees them
+    struct Data {
+        ~Data();
+        uint8_t* bytes = nullptr;
+        uint8_t* verts = nullptr;   // linear memory on 3DS
+        uint8_t* indices = nullptr;
+        size_t size = 0, vsize = 0, isize = 0;
+    };
+    void build();
     void buildNode(int i);
     void applyTrack(AnimPlayer& p, const Track& t, float from, float to, bool first, bool seekOnly);
     void computeWorld(int i, const Mat34& parentWorld, bool parentVisible, bool force);
@@ -257,7 +273,8 @@ private:
     void readExtra(Node& n);
 
     std::string name_;
-    uint8_t* data_ = nullptr;
+    std::shared_ptr<Data> shared_;
+    uint8_t* data_ = nullptr;   // shared_'s, as are vblob_ and iblob_
     size_t size_ = 0;
     const fmt::Header* hdr_ = nullptr;
     const char* strBase_ = nullptr;
@@ -265,7 +282,7 @@ private:
     uint32_t strCount_ = 0;
     const uint32_t* pool_ = nullptr;
 
-    uint8_t* vblob_ = nullptr;   // linear memory on 3DS
+    uint8_t* vblob_ = nullptr;
     uint8_t* iblob_ = nullptr;
     size_t vsize_ = 0, isize_ = 0;
 

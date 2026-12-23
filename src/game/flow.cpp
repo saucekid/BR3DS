@@ -134,6 +134,11 @@ bool Flow::init(Scene& table, const char* romfsDir) {
         pRoundBlink_ = P(ri + "/animator_round blinker");
     }
     nCamera_ = table.find("Camera");
+    // the original's brackets in the scene are clear until pointed at (ui_opacity_inactive 0); here the bottom screen has them
+    for (int i = 0; i < table.nodeCount(); i++) {
+        const std::string at = table.pathOf(i);
+        if (at.find("bracket selection 3d_") != std::string::npos || at.find("3d ui_briefcase intake") != std::string::npos) table.setVisible(i, false);
+    }
     pIntro_ = P("intro parent/animator_intro");
     pClubHit_ = P("backroom main parent/club light underside_CLUB/animator_light hit");
     // the brick wall above the defibrillator side (backroom visual parent/Plane_020) faces away from the seat
@@ -449,6 +454,12 @@ bool Flow::init(Scene& table, const char* romfsDir) {
         itemScene_[i] = s;
         owned_.push_back(s);
     }
+    nStatueCup_ = table.find("backroom visual parent/Cylinder_007");
+    {
+        Scene* s = new Scene();   // only packed with the update's files
+        if (s->load((dir + "/scenes/statue.bsc").c_str())) { statueScene_ = s; s->updateTransforms(); owned_.push_back(s); }
+        else delete s;
+    }
     if (const CamSocket* home = layout_.socket("home")) cam_.snap(*home);
     return pShotgun_ >= 0 && pDealerHands_ >= 0;
 }
@@ -650,8 +661,72 @@ void Flow::cutWire(int side, const char* backTo) {
     seq_.wait(1.f);
 }
 
+// RESET applies at once but would also be applied again by the next update, over whatever is posed after it (the
+// shotgun put under the table for the waiver, the intro's camera): the player is stopped behind it.
+void Flow::restPose(int player) {
+    if (player < 0) return;
+    play(player, "RESET");
+    table_->stop(player);
+}
+
+// What a run can leave on when it is cut short (START held back to the menu, a death, the ending): the scene and its
+// scripts are loaded afresh in the original, here the same Flow starts over.
+void Flow::clearRunState() {
+    pending_.clear();
+    known_.clear();
+    announced_ = false;
+    onContinue_ = nullptr;
+    heavenReq_ = restartReq_ = false;
+    blackout_ = speakersOff_ = false;
+    snapIn_ = false;
+    revivalClicks_ = false;
+    timeScale_ = slowPitch_ = 1.f;
+    slowT_ = -1.f;
+    splatT_ = -1.f; splatFrame_ = -1; splatAlpha_ = 0.f;
+    shake_ = revival_ = 0.f;
+    revivalT_ = adrT_ = adrBackT_ = cigT_ = indicatorT_ = -1.f;
+    cigMed_ = 0;
+    muzzleT_ = -1.f;
+    if (nMuzzleLight_ >= 0) table_->node(nMuzzleLight_).lightEnergy = 0.f;
+    if (nMuzzleModel_ >= 0) table_->setVisible(nMuzzleModel_, false);
+    if (nDefib_ >= 0) table_->setVisible(nDefib_, false);
+    gridHintT_ = 0.f;
+    if (nGridHint_ >= 0) table_->setVisible(nGridHint_, false);
+    playerWinOn_ = false;
+    if (nPlayerWin_ >= 0) table_->setVisible(nPlayerWin_, false);
+    // double or nothing: a doubled score kept its value into the next run (and its ending into the main game's)
+    runTime_ = 0.f;
+    donDoubling_ = donScoreOn_ = donTextOn_ = endlessEnding_ = false;
+    donRounds_ = donPrev_ = donStart_ = donEnd_ = donShown_ = donCursor_ = 0;
+    donLerpT_ = -1.f;
+    restPose(pDonMachine_);
+    // the pill choice, the bathroom's CRT and the signature machine, left while in use
+    pillUi_ = pillUiTo_ = 0.f;
+    crtOn_ = crtViewing_ = false;
+    crtZoom_ = 0.f;
+    for (bool& l : crtPartLoop_) l = false;
+    for (int n : crtBoot_) if (n >= 0) table_->setVisible(n, false);
+    for (int n : crtLogo_) if (n >= 0) table_->setVisible(n, false);
+    if (nCrtNoCon_ >= 0) table_->setVisible(nCrtNoCon_, false);
+    machineOn_ = false;
+    if (nMachine_ >= 0) table_->setVisible(nMachine_, false);
+}
+
 void Flow::resetTable() {
     resetCutter();
+    // the shotgun and the player's items at rest: a run cut short left the gun in someone's hands, or an item's
+    // animation still moving the camera
+    if (nGun_ >= 0 && gunShaking_) table_->setPosition(nGun_, gunPos_);
+    if (nGun_ >= 0 && gunHover_ > 0.f) {
+        Vec3 p = table_->node(nGun_).pos;
+        p.x = 0.f;
+        table_->setPosition(nGun_, p);
+    }
+    gunShaking_ = false;
+    gunHover_ = 0.f;
+    restPose(pPlayerItems_);
+    restPose(pShotgun_);
+    restPose(pLoadHand_);
     // the scene reloads in the original (a death, a new game): the barrel is whole again, with no regrow to show
     segmentTarget_ = 1.f;
     setSegmentAlpha(1.f);
@@ -740,7 +815,7 @@ void Flow::itemIntro() {
     seq_.call([this] { camGo("briefcase"); boxOut_ = true; });
     seq_.wait(0.8f);
     if (!readDistIntro_) {
-        seq_.call([this] { say(std::to_string(rules_.roundDef().itemsToGrab) + " " + text_("ITEMS EACH")); });
+        seq_.call([this] { say(text_.with("ITEMS EACH", std::to_string(rules_.roundDef().itemsToGrab))); });
         seq_.wait(2.5f);
         seq_.call([this] { say(text_("MORE ITEMS")); });
         seq_.wait(2.5f);
@@ -1247,7 +1322,7 @@ Mat34 Flow::gridWorld(int side, int slot, Item it) const {
 // Rebuild the prop list from the rules' inventories (+ the item in hand while placing).
 void Flow::syncItemProps() {
     props_.erase(std::remove_if(props_.begin(), props_.end(), [this](const gfx::Prop& p) {
-        return p.scene != shellScene_[0] && p.scene != shellScene_[1];
+        return p.scene != shellScene_[0] && p.scene != shellScene_[1] && p.scene != statueScene_;
     }), props_.end());
     for (int s = 0; s < 2; s++) {
         const Inventory& inv = freezeItems_ ? frozenInv_[s] : grabFreeze_ ? grabInv_[s] : rules_.inventory((Side)s);
@@ -1290,6 +1365,17 @@ void Flow::setShellProps(int count, const std::vector<Shell>* seq) {
         if ((int)shellOrder_.size() > count) shellOrder_.resize(count);
     }
     placeShellProps();
+}
+
+// StatueManager.CheckStatus
+void Flow::syncStatue() {
+    if (!statueScene_) return;
+    const bool want = name_ == "vellon";
+    auto it = std::find_if(props_.begin(), props_.end(), [this](const gfx::Prop& p) { return p.scene == statueScene_; });
+    if (want == (it != props_.end())) return;
+    if (want) props_.push_back({statueScene_, Mat34::identity(), true, false, false});
+    else props_.erase(it);
+    if (nStatueCup_ >= 0) table_->setVisible(nStatueCup_, !want);
 }
 
 void Flow::placeShellProps() {
@@ -1380,8 +1466,8 @@ void Flow::onMethod(const MethodCall& c) {
             if (e.type == Ev::PhoneMessage) {
                 if (e.a < 0) say(text_("UNFORTUNATE"));
                 else {
-                    static const char* ord[] = {"", "SEQUENCE2", "SEQUENCE3", "SEQUENCE4", "SEQUENCE5", "SEQUENCE6", "SEQUENCE7", "SEQUENCE7"};
-                    say(text_(ord[std::min(e.a, 7)]) + "\n... " + text_(e.shell == Shell::Live ? "LIVEROUND" : "BLANKROUND"));
+                    static const char* ord[] = {"", "SEQUENCE2", "SEQUENCE3", "SEQUENCE4", "SEQUENCE5", "SEQUENCE6", "SEQUENCE7"};
+                    say(text_(ord[std::min(e.a, 6)]) + "\n... " + text_.with(e.shell == Shell::Live ? "LIVEROUND" : "BLANKROUND", ""));
                 }
             }
     } else if (m == "ShowDealerInspectionText") {
@@ -1473,6 +1559,7 @@ void Flow::begin(Mode mode, uint32_t seed) {
     stats_ = Stats{};
     spookCount_ = 0;      // ItemManager's spook_counter / spook_fired: one game
     spookFired_ = false;
+    clearRunState();
     play(pGod_, "RESET");
     boxOut_ = false;
     revivalMusic_ = welcomeBack_ = false;
@@ -1751,6 +1838,7 @@ void Flow::hideClub() {
 // ------------------------------------------------------------------------------- the waiver
 // SignatureManager.SetupWaiver: the shotgun goes under the table and the release form onto it.
 void Flow::setupWaiver() {
+    restPose(pWaiver_);   // the machine and the form as before a signing cut short
     if (nShotgunParent_ >= 0) table_->setPosition(nShotgunParent_, {-1.738f, -5.f, -0.041f});
     if (nWaiver_ >= 0) {
         table_->setPosition(nWaiver_, {-29.613f, -35.341f, -6.696f});
@@ -2075,8 +2163,8 @@ void Flow::showShells() {
     float showFor = 2.5f;
     if (!skipShellDesc_) {
         seq_.call([this, lives, blanks] {
-            std::string s = std::to_string(lives) + " " + text_(lives == 1 ? "LIVEROUND" : "LIVEROUNDS") + " " +
-                            std::to_string(blanks) + " " + text_(blanks == 1 ? "BLANKROUND" : "BLANKROUNDS");
+            std::string s = text_.with(lives == 1 ? "LIVEROUND" : "LIVEROUNDS", std::to_string(lives)) + " " +
+                            text_.with(blanks == 1 ? "BLANKROUND" : "BLANKROUNDS", std::to_string(blanks));
             say(s);
             announced_ = true;
         });
@@ -2985,6 +3073,7 @@ void Flow::batchWon() {
 
 // ------------------------------------------------------------------------------------------ update
 void Flow::update(float dt, const Input& inRaw) {
+    syncStatue();
 #if BR3DS_DEV
     {   // dev: log any frame where one of the dealer's hands shows two hand models at once
         static std::string lastDup[2];
@@ -3386,8 +3475,11 @@ void Flow::beginEndingScene() {
         }
         char b[96];
         auto line = [&](int i, const char* key, int v) {
-            std::snprintf(b, sizeof b, "%s %d", tx(key).c_str(), v);
-            endLine_[i] = b;
+            // v2.2.0: the figures in a column of their own, dots up to it (v1.2.0's text brought its own dots)
+            std::string s = tx(key);
+            while (!s.empty() && (s.back() == '.' || s.back() == ' ')) s.pop_back();
+            endLine_[i] = s + " ";
+            endStat_[i] = std::to_string(v);
         };
         if (endlessEnding_) line(0, "ROUNDS BEAT", donRounds_);
         else line(0, "SHOTS FIRED", stats_.shots);
@@ -3535,6 +3627,8 @@ void Flow::endingTexts(std::vector<gfx::Text2D>& out) const {
             T.rot = wob(endT_, 1.4f, 0.0324965f, -0.00463545f);
         } else {
             T.x = 42.f; T.y = 125.f + 36.f * i - 19.f;
+            T.dotsTo = 1149.f * big;   // the label's width; the figure starts 1159 along
+            std::snprintf(T.tail, sizeof T.tail, "%s", endStat_[i].c_str());
         }
         T.px *= big;
         std::snprintf(T.s, sizeof T.s, "%s", endLine_[i].c_str());
@@ -3634,6 +3728,12 @@ void Flow::donResponse(bool yes) {
         });
         return;
     }
+    // as between batches (batchWon): a sawn barrel grows back first, and nobody is still cuffed
+    seq_.call([this] {
+        if (!sawnShown_) return;
+        regrowPending_ = true;
+        queueRegrow();
+    });
     seq_.call([this] {
         for (int s2 = 0; s2 < 2; s2++) frozenInv_[s2] = rules_.inventory((Side)s2);
         bool any = false;
@@ -3642,7 +3742,10 @@ void Flow::donResponse(bool yes) {
         rules_.restartBatches();
         take();
         syncItemProps();
-        musicResumeT_ = 2.f + (sawnShown_ ? 0.6f + 2.f : 0.f);
+        resetDealerHands();
+        if (nCuffBar_ >= 0) table_->setVisible(nCuffBar_, false);
+        play(pCuffBar_, "RESET");
+        musicResumeT_ = 2.f;
         batchIntro();
     });
 }
