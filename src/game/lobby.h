@@ -14,7 +14,7 @@ class Lobby {
 public:
     enum class Page : uint8_t { Home, Match, Items, Sequence, Nearby };   // Match, Items, Sequence: the original's customize page, in three
     enum class Act : uint8_t { None, Start, Exit };
-    enum class Way : uint8_t { Bots, Wireless, Online, Direct, Count };
+    enum class Way : uint8_t { Bots, Wireless, Online, Count };
     enum class Place : uint8_t { Nowhere, Opening, Hosting, Guest };
     enum class Ask : uint8_t { None, Host, Join, Find, Table, Server, Leave, Ready, Start, Kick, AddBot, Settings };
     struct Request { Ask what; int n = 0; };
@@ -49,7 +49,9 @@ public:
     int me = 0;
     int limit = kPlayers;          // the most players at the table, bots included: the original's PLAYER LIMIT
     bool canStart = false, starting = false;   // starting: the match has begun
-    std::vector<std::string> tables;           // nearby, or on the server's list
+    std::vector<std::string> tables;           // nearby, or on the server's list: "left\tright\tkey", the last two if any
+    static std::string tableKey(const std::string& row);   // what tells it from the others while the list changes
+    void list(const std::vector<std::string>& now);        // a new list: the cursor stays with its table
     int first = 0;                 // of them, the first on the screen
     bool searching = false;        // no answer yet
     bool friendsOnly = true;       // online: not on the server's list, the code is needed (the original's FRIENDS ONLY)
@@ -58,6 +60,8 @@ public:
     std::string note;              // what went wrong, until the next press
     std::string address;           // host: what the others type
     std::string server;            // the relay's address
+    enum class Reach : uint8_t { Trying, Up, Down, Offline } reach = Reach::Trying;   // has it answered?
+    std::string reachWhy;          // Down: where it got stuck
     TableSettings hosts;           // a guest: what the host has set
     bool hostsTimers = false;
 
@@ -65,6 +69,7 @@ public:
     void settle();                 // after a change: the cursor stands on something that is there
     // The players but this one, in the order of the rows below START GAME.
     std::vector<int> others() const;
+    std::vector<int> seated() const;   // everybody at the table, in the order of the top screen's list
     int count() const;
     bool hosting() const { return place == Place::Hosting; }
 
@@ -72,6 +77,7 @@ public:
     int round = 0;                 // the one being edited
     TableSettings saved, edit;
     bool timers = false, editTimers = false;
+    bool plainTimers() const { return way == Way::Online; }   // unless chosen: somebody far away may just stop
 
     // minus: the original's right click (numbers go down). wrap: a stylus has no second button, so past the most a
     // number starts over.
@@ -87,6 +93,7 @@ public:
 private:
     void go(Page p, int at);
     bool customizing() const { return page == Page::Match || page == Page::Items || page == Page::Sequence; }
+    int ownTimers = -1;            // chosen by hand, against the default (-1: not)
     int home() const;              // where the cursor starts on the first page
     void ask(Ask a, int n = 0) { requests.push_back({a, n}); }
 };

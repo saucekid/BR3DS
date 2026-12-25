@@ -44,12 +44,12 @@ docker run -d --restart unless-stopped -p 29321:29321 br3ds-relay
 
 ## In the game
 
-Everybody uses the same server: MULTIPLAYER, tick **ONLINE**, then **SERVER** and type its address (`br3ds-relay.yourname.workers.dev`, `play.example.org`, or `play.example.org:8000` for another port). The console remembers it.
+The game starts out with `br3ds-relay.jsiv.workers.dev`, so nothing has to be set up: MULTIPLAYER, tick **ONLINE**. To use another, press **SERVER** and type its address; everybody has to use the same one (`br3ds-relay.yourname.workers.dev`, `play.example.org`, or `play.example.org:8000` for another port). The console remembers it.
 
 - **With friends:** the host picks HOST TABLE and passes on the code; the others pick JOIN WITH CODE and type it.
 - **With anybody:** the host picks HOST TABLE and unticks FRIENDS ONLY. The table then shows under SEARCH FOR LOBBIES, for everybody on the same server.
 
-To have your own builds offer your server from the start, put its address in `local/relay.txt` (git-ignored), or use `make relay=<address>`.
+To have your own builds offer another server from the start, put its address in `local/relay.txt` (git-ignored), or use `make relay=<address>`.
 
 ## Good to know
 

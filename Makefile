@@ -16,8 +16,8 @@ TOPDIR ?= $(CURDIR)
 include $(DEVKITARM)/3ds_rules
 
 dev		?=	1
-# the online server the game offers from the start (server/README.md); local/relay.txt keeps yours out of the repo
-relay	?=	$(shell cat $(or $(TOPDIR),.)/local/relay.txt 2>/dev/null | tr -cd 'A-Za-z0-9.:/_-')
+# the online server the game offers from the start (server/README.md): the one in local/relay.txt if there is one
+relay	?=	$(or $(shell cat $(or $(TOPDIR),.)/local/relay.txt 2>/dev/null | tr -cd 'A-Za-z0-9.:/_-'),br3ds-relay.jsiv.workers.dev)
 TARGET		:=	br3ds
 BUILD		:=	obj
 SOURCES		:=	src src/engine src/gfx src/audio src/game src/net src/ui src/platform src/dev
@@ -91,14 +91,14 @@ cia: all
 # 3) pack to romfs/. See docs/formats.md.
 dump:
 	@bash tools/dump.sh "$(GAME_DIR)" "$(GODOT)"
-# Optional, after dump: heaven, the credits and the statue of the game's v2.2.0 update. UPDATE_RAW is its unpacked
+# After dump: heaven, the credits and the statue of the game's v2.2.0 update. UPDATE_RAW is its unpacked
 # package and UPDATE_DIR the same converted to a project; its models need a Godot 4.5 or newer.
 UPDATE_RAW	?=	local/update/raw
 UPDATE_DIR	?=	local/update/project
 GODOT45		?=	/c/Users/$(notdir $(HOME))/Downloads/Godot_v4.5-stable_win64.exe/Godot_v4.5-stable_win64_console.exe
 dump-update:
 	@bash tools/dump_update.sh "$(UPDATE_RAW)" "$(UPDATE_DIR)" "$(GODOT45)"
-# Optional, after dump-update: the multiplayer table (romfs/table)
+# After dump-update: the multiplayer table (romfs/table)
 dump-table:
 	@bash tools/dump_table.sh "$(UPDATE_DIR)" "$(GODOT45)"
 pack-table:
@@ -108,7 +108,21 @@ pack:
 	@"$(PYTHON)" -I tools/pack.py build/dump/scenes "$(GAME_DIR)" romfs main menu heaven shell "shell ejection_player" \
 		item_adrenaline "item_beer can" "item_burner phone" item_cigarettes "item_expired medicine" \
 		item_handcuffs item_handsaw item_inverter "item_magnifying glass"
-assets: dump pack banner
+# v2.2.0 with its multiplayer; UPDATE=0, or no files of it, packs v1.2.0 alone
+UPDATE		?=	$(if $(wildcard $(UPDATE_RAW)/project.binary),1,0)
+assets:
+	@$(MAKE) --no-print-directory dump
+ifeq ($(UPDATE),1)
+	@$(MAKE) --no-print-directory dump-update
+	@$(MAKE) --no-print-directory pack
+	@$(MAKE) --no-print-directory dump-table
+	@$(MAKE) --no-print-directory pack-table
+else
+	@echo "v2.2.0 not in $(UPDATE_RAW): packing v1.2.0, without multiplayer"
+	@rm -rf build/dump220 romfs/table
+	@$(MAKE) --no-print-directory pack
+endif
+	@$(MAKE) --no-print-directory banner
 
 # HOME Menu icon and banner from the user's own game (tools/make_banner.py, into the git-ignored build/meta): the
 # desktop icon, and a 3D banner (the title logo behind, the shotgun hovering in front) converted to CGFX with pycgfx.

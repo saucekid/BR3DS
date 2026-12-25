@@ -171,7 +171,6 @@ void Rules::startRound() {
     else if (round_ < kBatchRounds - 1) round_++;
     cuffed_[0] = cuffed_[1] = false;
     aboutToBreakFree_[0] = aboutToBreakFree_[1] = false;
-    if (sawed_) { sawed_ = false; emit(Ev::BarrelRegrown); }
     emit(Ev::RoundStarted, Side::Player, Item::None, Shell::Blank, round_);
     const RoundDef& r = rounds_[round_];
     if (r.bootCounter) {
@@ -412,8 +411,7 @@ void Rules::applyItem(Side user, Item it) {
         ejectChamber();
         emit(Ev::ShellEjected, user, Item::None, s);
         if (shells_.empty()) {
-            // racked the last shell: next load
-            if (sawed_) { sawed_ = false; emit(Ev::BarrelRegrown); }
+            // racked the last shell: next load. No shot was fired, so a sawn barrel stays sawn (StartRound: no GrowBarrel)
             phase_ = Phase::RoundOver;
         }
         break;
@@ -477,6 +475,9 @@ bool Rules::stealItem(int dealerSlot) {
     if (!canSteal(dealerSlot)) return false;
     Item it = inv_[1].slots[dealerSlot].item;
     amount_[1][(int)it]--;
+    amount_[0][(int)it]--;   // quirk: ItemInteraction.InteractWith takes it off the player's count as well
+    // HandManager.RemoveItem_Remote: the dealer no longer counts on it
+    if (auto li = std::find(dLastList_.begin(), dLastList_.end(), it); li != dLastList_.end()) dLastList_.erase(li);
     removeItem(Side::Dealer, dealerSlot);
     phase_ = Phase::PlayerTurn;
     emit(Ev::ItemUsed, Side::Player, it, Shell::Blank, dealerSlot, 1);

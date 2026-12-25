@@ -310,14 +310,10 @@ void Monitor::touch(const Flow& flow, Input& in, float dt) {
         return;
     }
     if (p == Prompt::Crt) {
-        // the CRT's keys: press one (it lights), release on it to press it
-        if (pressed) {
-            crtPress_ = -1;
-            for (int k = 0; k < 4; k++)
-                if (k != 2 && ((crtOk_ && crtBox_[k].hit(x, y)) || crtButton(k).hit(x, y))) crtPress_ = k;
-        }
+        // a key or a window's tab: press it (it lights), release on it to choose it
+        if (pressed) crtPress_ = crtUnder(x, y);
         if (released) {
-            if (crtPress_ >= 0 && (crtBox_[crtPress_].hit(x, y) || crtButton(crtPress_).hit(x, y))) { in.pick = crtPress_; in.a = true; }
+            if (crtPress_ >= 0 && crtUnder(x, y) == crtPress_) { in.pick = crtPress_; in.a = true; }
             crtPress_ = -1;
         }
         wasTouching_ = touching;
@@ -476,8 +472,7 @@ void Monitor::drawTooltip(const Flow& flow, Item it, const Rect& near) {
     drawTooltipText(name.c_str(), desc.c_str(), near);
 }
 
-void Monitor::drawDescStrip(const std::string& name, std::string desc) {
-    C2D_Font font = receipt_;   // the dialogue / description font
+void descStrip(C2D_Font font, C2D_TextBuf buf_, const std::string& name, std::string desc) {
     if (!font) return;
     for (size_t at; (at = desc.find("\\n")) != std::string::npos;) desc.replace(at, 2, "\n");
     std::vector<std::string> lines;
@@ -567,42 +562,12 @@ void Monitor::draw(const Flow& flow, float dt, const char* devLine) {
             return;
         }
     }
-    // the bathroom CRT: its keys face on, a frame on each (lit as pressed), its word under it
+    // the bathroom CRT: its buttons
     {
         bool on = p == Prompt::Crt;
         crtFade_ += ((on ? 1.f : 0.f) - crtFade_) * std::min(1.f, dt * (on ? 3.f : 8.f));
-        if (crtFade_ > 0.01f && crtShown_) {
-            C2D_Image img{&tex_, &sub_};
-            C2D_ImageTint tint;
-            C2D_PlainImageTint(&tint, rgba(0, 0, 0, 255), 1.f - crtFade_);
-            C2D_DrawImageAt(img, 0, 0, 0.1f, &tint, 320.f / 512.f, 240.f / 256.f);
-            C2D_DrawRectSolid(0, 0, 0.11f, 1, 1, 0);   // back to plain colour mode before the glyphs
-            // the key strip in a band at the top; below it a plain panel of four buttons, one per key
-            // the band ends just under the keys (the flesh hanging below them is cut off)
-            crtBand_ = 104.f;
-            if (crtOk_) {
-                float b = 0.f;
-                for (int k = 0; k < 4; k++) b = std::max(b, crtBox_[k].y + crtBox_[k].h);
-                crtBand_ = std::clamp(b + 4.f, 40.f, 120.f);
-            }
-            C2D_DrawRectSolid(0, crtBand_, 0.12f, 320, 240 - crtBand_, rgba(0, 0, 0, (int)(255 * crtFade_)));
-            C2D_DrawRectSolid(14, crtBand_, 0.13f, 292, 1, withAlpha(kMint, 0.25f * crtFade_));
-            static const char* kWord[4] = {"<", ">", "WINDOW", "EXIT"};
-            static const char* kHint[4] = {"LEFT", "RIGHT", "A", "B"};
-            for (int k = 0; k < 4; k++) {
-                if (k == 2) continue;   // no WINDOW button: left / right cycle the windows
-                float lit = std::max(flow.crtFlash(k), crtPress_ == k ? 1.f : 0.f);
-                // the 3D key: a faint frame, bright as it is pressed
-                if (crtOk_)
-                    drawFrame(crtBox_[k], withAlpha(kMint, (0.2f + 0.75f * lit) * crtFade_), lit > 0.f ? t_ : 0.f);
-                Rect r = crtButton(k);
-                float a = (0.4f + 0.55f * lit + 0.06f * std::sin(t_ * 3.f + k)) * crtFade_;
-                if (lit > 0.f) C2D_DrawRectSolid(r.x + 3, r.y + 3, 0.14f, r.w - 6, r.h - 6, withAlpha(kMint, 0.12f * lit * crtFade_));
-                drawFrame(r, withAlpha(kMint, std::min(1.f, a)), lit > 0.f ? t_ : 0.f);
-                drawText(steel_ ? steel_ : dot_, kWord[k], r.x + r.w * 0.5f, r.y + (k < 2 ? 8 : 16), k < 2 ? 1.3f : 0.5f,
-                         withAlpha(kMint, (0.7f + 0.3f * lit) * crtFade_), 1);
-                drawText(dot_, kHint[k], r.x + r.w * 0.5f, r.y + r.h - 18, 0.32f, withAlpha(kMint, 0.5f * crtFade_), 1);
-            }
+        if (crtFade_ > 0.01f) {
+            drawCrt(flow);
             return;
         }
     }
@@ -701,8 +666,8 @@ void Monitor::draw(const Flow& flow, float dt, const char* devLine) {
                 int s = pressSlot_ >= 0 ? pressSlot_ : pressGun_ ? kGridSlots : flow.cursor();
                 if (s >= 0 && s < kGridSlots && pinv.slots[s].item != Item::None) {
                     const char* key = itemTextKey(pinv.slots[s].item);
-                    drawDescStrip(flow.text()(key), flow.text()((std::string(key) + " DESC").c_str()));
-                } else if (s == kGridSlots) drawDescStrip("SHOTGUN", flow.text()("SHOTGUN DESC"));
+                    descStrip(receipt_, buf_, flow.text()(key), flow.text()((std::string(key) + " DESC").c_str()));
+                } else if (s == kGridSlots) descStrip(receipt_, buf_, "SHOTGUN", flow.text()("SHOTGUN DESC"));
             }
             break;
         }
@@ -720,7 +685,7 @@ void Monitor::draw(const Flow& flow, float dt, const char* devLine) {
                 int s = flow.cursor();
                 if (s >= 0 && s < kGridSlots && dinv.slots[s].item != Item::None) {
                     const char* key = itemTextKey(dinv.slots[s].item);
-                    drawDescStrip(flow.text()(key), flow.text()((std::string(key) + " DESC").c_str()));
+                    descStrip(receipt_, buf_, flow.text()(key), flow.text()((std::string(key) + " DESC").c_str()));
                 }
             }
             float left = std::max(0.f, flow.stealTimeLeft());
@@ -838,58 +803,31 @@ void Monitor::frameDouble(const Flow& flow) {
     donOk_ = donBox_[0].w > 0.f && donBox_[1].w > 0.f;
 }
 
-// The CRT seen face on from where you stand: its screen and the key strip under it fill the bottom screen; each
-// key's box is its mesh bounds as this camera sees them.
-void Monitor::frameCrt(const Flow& flow) {
-    crtOk_ = false;
-    const Scene* sc = flow.tableScene();
-    if (!sc || flow.crtNode() < 0) return;
-    auto centre = [&](int ni) {
-        const Node& n = sc->node(ni);
-        if (n.mesh < 0) return n.world.origin();
-        const Mesh& me = sc->meshes()[n.mesh];
-        return n.world.xform((me.aabbMin + me.aabbMax) * 0.5f);
-    };
-    for (int k = 0; k < 4; k++) if (flow.crtKeyNode(k) < 0) return;
-    Vec3 k0 = centre(flow.crtKeyNode(0)), k3 = centre(flow.crtKeyNode(3));
-    Vec3 mid = (k0 + k3) * 0.5f;
-    Vec3 eye = flow.camera().world.origin();
-    Vec3 back = normalize(eye - mid);            // towards you
-    Vec3 right = normalize(k3 - k0);              // the arrows on the left, EXIT on the right
-    right = normalize(right - back * dot(right, back));
-    Vec3 up = cross(back, right);
-    float span = length(k3 - k0);
-    float fov = 36.f, t = std::tan(deg2rad(fov) * 0.5f);
-    // only the controls: the key strip across the width near the top, the words under it; the screen stays on
-    // the top screen
-    float dist = span * 0.72f / (t * kAspect);
-    Vec3 pos = mid - up * (span * 0.4f) + back * dist;   // the strip near the top, the screen out of view
-    Mat34 m = Mat34::identity();
-    for (int r = 0; r < 3; r++) {
-        m.m[r][0] = right[r];
-        m.m[r][1] = up[r];
-        m.m[r][2] = back[r];
-        m.m[r][3] = pos[r];
+int Monitor::crtUnder(int x, int y) const {
+    for (int b = 0; b < 8; b++) if (b != 2 && crtButton(b).hit(x, y)) return b;
+    return -1;
+}
+
+// The terminal's buttons in its own green; what it shows is on the top screen.
+void Monitor::drawCrt(const Flow& flow) {
+    const u32 green = rgba(219, 255, 182);   // as on its screen
+    static const char* kWord[8] = {"<", ">", "", "EXIT", "TOP SCORES", "GLOBAL", "FRIENDS", "STATS"};
+    for (int b = 0; b < 8; b++) {
+        if (b == 2) continue;                  // WINDOW: A, or straight to one of the four
+        const Rect r = crtButton(b);
+        const bool on = b >= 4 && flow.crtWindow() == b - 4;
+        const float lit = crtPress_ == b ? 1.f : b < 4 ? flow.crtFlash(b) : 0.f;
+        const float fill = std::max(on ? 0.22f : 0.f, 0.4f * lit), k = (on ? 1.f : 0.5f + 0.5f * lit) * crtFade_;
+        const u32 line = withAlpha(green, k);
+        if (fill > 0.f) C2D_DrawRectSolid(r.x, r.y, 0.13f, r.w, r.h, withAlpha(green, fill * crtFade_));
+        C2D_DrawRectSolid(r.x, r.y, 0.14f, r.w, 1, line);
+        C2D_DrawRectSolid(r.x, r.y + r.h - 1, 0.14f, r.w, 1, line);
+        C2D_DrawRectSolid(r.x, r.y, 0.14f, 1, r.h, line);
+        C2D_DrawRectSolid(r.x + r.w - 1, r.y, 0.14f, 1, r.h, line);
+        const float s = b < 2 ? 1.f : 0.6f;
+        drawText(dot_, kWord[b], r.x + r.w * 0.5f, r.y + r.h * 0.5f - s * C2D_FontGetInfo(dot_)->lineFeed * 0.5f, s,
+                 withAlpha(green, (on ? 1.f : 0.75f + 0.25f * lit) * crtFade_), 1);
     }
-    crt_.cam.world = m;
-    crt_.cam.fovDeg = fov;
-    crt_.cam.znear = dist * 0.2f;
-    crt_.cam.zfar = dist * 6.f;
-    for (int k = 0; k < 4; k++) {
-        crtBox_[k] = {};
-        float lx = 1e9f, ly = 1e9f, hx = -1e9f, hy = -1e9f;
-        const Node& n = sc->node(flow.crtKeyNode(k));
-        if (n.mesh < 0) continue;
-        const Mesh& me = sc->meshes()[n.mesh];
-        for (int c = 0; c < 8; c++) {
-            Vec3 q{c & 1 ? me.aabbMax.x : me.aabbMin.x, c & 2 ? me.aabbMax.y : me.aabbMin.y, c & 4 ? me.aabbMax.z : me.aabbMin.z};
-            float x, y;
-            if (!project(crt_, n.world.xform(q), x, y)) continue;
-            lx = std::min(lx, x); ly = std::min(ly, y); hx = std::max(hx, x); hy = std::max(hy, y);
-        }
-        if (lx < hx) crtBox_[k] = {lx - 4, ly - 4, hx - lx + 8, hy - ly + 8};
-    }
-    crtOk_ = crtBox_[0].w > 0.f && crtBox_[3].w > 0.f;
 }
 
 void Monitor::frameMachine(const Flow& flow) {
@@ -1367,7 +1305,6 @@ using namespace br::game;
 void Monitor::prerender(const Flow& flow) {
     machineShown_ = false;
     donShown_ = false;
-    crtShown_ = false;
     if (!texOk_) return;
     if (flow.prompt() == Prompt::DoubleOrNothing || flow.donTextOn()) {
         frameDouble(flow);
@@ -1390,29 +1327,6 @@ void Monitor::prerender(const Flow& flow) {
         return;
     }
     donSig_ = 0;
-    if (flow.prompt() == Prompt::Crt) {
-        frameCrt(flow);
-        if (!crtOk_) return;
-        // re-render only when a key moved or the screen changed (its texts come and go during the boot)
-        uint32_t h = 2166136261u;
-        for (int k = 0; k < 4; k++) {
-            int n = flow.crtKeyNode(k);
-            if (n < 0) continue;
-            const uint8_t* b = (const uint8_t*)&flow.tableScene()->node(n).world;
-            for (size_t i = 0; i < sizeof(Mat34); i++) { h ^= b[i]; h *= 16777619u; }
-        }
-        for (const auto& l : flow.crtLabels()) for (char c : l.text) { h ^= (uint8_t)c; h *= 16777619u; }
-        if (h == crtSig_ && texView_ == -3) { crtShown_ = true; return; }
-        if (gfx::renderView(*const_cast<Scene*>(flow.tableScene()), crt_.cam, &tex_, kAspect, flow.crtNode())) {
-            crtShown_ = true;
-            crtSig_ = h;
-            texView_ = -3;
-            machineSig_ = 0;
-            donSig_ = 0;
-        }
-        return;
-    }
-    crtSig_ = 0;
     if (flow.signatureScreenOn() && (machineReady_ || flow.prompt() == Prompt::Signature)) {
         frameMachine(flow);
         if (!machineOk_) return;
@@ -1435,8 +1349,13 @@ void Monitor::prerender(const Flow& flow) {
         // a second, not every frame (a second full scene render per frame halves the frame rate on hardware)
         static u64 lastRender = 0;
         u64 now = svcGetSystemTick();
+        // once the raised gun has settled, its slight sway is not worth the room drawn a second time
+        static u64 raised = 0;
+        const bool choice = flow.prompt() == Prompt::ShootChoice;
+        if (!choice) raised = 0; else if (!raised) raised = now;
+        const bool rests = choice && now - raised > SYSCLOCK_ARM11 && v.sig && texView_ == sv;
         bool due = texView_ != sv || !v.sig || (now - lastRender) >= (u64)(SYSCLOCK_ARM11 / 15);
-        if (v.valid && (sig != v.sig || !v.sig || texView_ != sv) && due) {
+        if (v.valid && (sig != v.sig || !v.sig || texView_ != sv) && due && !rests) {
             lastRender = now;
             if (gfx::renderView(*flow.tableScene(), v.cam, &tex_, kAspect)) {
                 v.sig = sig ? sig : 1;

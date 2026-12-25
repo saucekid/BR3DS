@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "platform/autotest.h"
+#include "ui/monitor.h"
 
 namespace br::ui {
 using namespace br::game;
@@ -21,22 +22,24 @@ static constexpr float kAspect = 320.f / 240.f, kUseHold = .6f;
 bool TablePad::init() {
     dot_ = C2D_FontLoad("romfs:/fonts/dot.bcfnt");
     steel_ = C2D_FontLoad("romfs:/fonts/steelfish.bcfnt");
+    receipt_ = C2D_FontLoad("romfs:/fonts/receipt.bcfnt");
     buf_ = C2D_TextBufNew(2048);
     bolt_ = C2D_SpriteSheetLoad("romfs:/ui/charge.t3x");
     face_ = C2D_SpriteSheetLoad("romfs:/table/ui/player.t3x");
     texOk_ = C3D_TexInitVRAM(&tex_, 512, 256, GPU_RGBA8) || C3D_TexInit(&tex_, 512, 256, GPU_RGBA8);
     if (texOk_) C3D_TexSetFilter(&tex_, GPU_LINEAR, GPU_LINEAR);
-    return dot_ && steel_ && buf_ && texOk_;
+    return dot_ && steel_ && receipt_ && buf_ && texOk_;
 }
 void TablePad::exit() {
     if (dot_) C2D_FontFree(dot_);
     if (steel_) C2D_FontFree(steel_);
+    if (receipt_) C2D_FontFree(receipt_);
     if (buf_) C2D_TextBufDelete(buf_);
     if (bolt_) C2D_SpriteSheetFree(bolt_);
     if (face_) C2D_SpriteSheetFree(face_);
     bolt_ = face_ = nullptr;
     if (texOk_) C3D_TexDelete(&tex_);
-    dot_ = steel_ = nullptr;
+    dot_ = steel_ = receipt_ = nullptr;
     buf_ = nullptr;
     texOk_ = false;
 }
@@ -78,7 +81,7 @@ TablePad::Rect TablePad::slotRect(const View& v, const TableFlow& flow, int seat
     return {x - half, y - half, half * 2, half * 2};
 }
 void TablePad::build(const TableFlow& flow) {
-    frame(view_[0], flow, -10.6f, .7f, 6.7f);     // your eight places, the shotgun along the top edge
+    frame(view_[0], flow, -11.8f, 1.2f, 6.7f);     // your eight places, the shotgun along the top edge
     frame(view_[1], flow, -6.9f, 10.4f, 10.4f);   // everybody else's
     for (int k = 0; k < 2; k++) for (int s = 0; s < kSeats; s++) for (int i = 0; i < kGridSlots; i++) slot_[k][s][i] = slotRect(view_[k], flow, s, i);
     // the shotgun turns with the centrepiece: on your turn its stock is towards you
@@ -245,7 +248,8 @@ TableFlow::Input TablePad::input(const TableFlow& flow, u32 down, float dt) {
         last_ = prompt_;
         cursor_ = press_ = -1;
         held_ = 0.f;
-        if (texView_ != (last_ == Prompt::Steal)) fade_ = 0.f;
+        // the table is there at once while you take items or while it was on the screen already
+        fade_ = stays_ || prompt_ == Prompt::Intake || prompt_ == Prompt::Place ? 1.f : texView_ != (last_ == Prompt::Steal) ? 0.f : fade_;
     }
     const bool touch = (at::held() & KEY_TOUCH) != 0, pressed = touch && !touching_, released = !touch && touching_;
     touching_ = touch;
@@ -317,6 +321,8 @@ TableFlow::Input TablePad::input(const TableFlow& flow, u32 down, float dt) {
 uint32_t TablePad::signature(const TableFlow& flow) const {
     uint32_t h = 2166136261u;
     auto mix = [&](const void* p, size_t n) { const uint8_t* b = (const uint8_t*)p; for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; } };
+    const uint32_t lamps = flow.lamps();   // (they hang on the seats, which are left out below)
+    mix(&lamps, sizeof lamps);
     for (const gfx::Prop& p : flow.props()) {
         bool seat = false;
         for (int s = 0; s < kSeats; s++) seat |= p.scene == &flow.seatScene(s);
@@ -326,7 +332,22 @@ uint32_t TablePad::signature(const TableFlow& flow) const {
     }
     return h ? h : 1;
 }
+// Between two things to choose of the same kind - the next item from the briefcase, or your turn going on once an item
+// is used - the table stays on the screen.
+bool TablePad::stays(const TableFlow& flow) const {
+    const TableView& v = flow.shown();
+    const int me = flow.me();
+    if (last_ == Prompt::Intake || last_ == Prompt::Place) return v.phase == TPhase::Grab && v.seat[me].taking;
+    if (last_ == Prompt::Turn || last_ == Prompt::Steal) return (v.phase == TPhase::Turn || v.phase == TPhase::Steal) && v.turn == me;
+    return false;
+}
 void TablePad::prerender(TableFlow& flow) {
+    stays_ = prompt_ == Prompt::None && stays(flow);
+    if (stays_ && texView_ >= 0 && flow.lamps() != lamps_) {   // only the health counters, meanwhile
+        View& v = view_[texView_];
+        if (gfx::renderView(flow.room(), v.cam, &tex_, kAspect)) { lamps_ = flow.lamps(); v.sig = 0; }
+        return;
+    }
     if (prompt_ != Prompt::Turn && prompt_ != Prompt::Place && prompt_ != Prompt::Steal && prompt_ != Prompt::Intake) return;
     const int want = prompt_ == Prompt::Steal;
     View& v = view_[want];
@@ -335,7 +356,7 @@ void TablePad::prerender(TableFlow& flow) {
     // something moves: at most 15 times a second, a second view of the room is as dear as the first
     if (texView_ == want && (v.sig == sig || now - rendered_ < SYSCLOCK_ARM11 / 15)) return;
     rendered_ = now;
-    if (gfx::renderView(flow.room(), v.cam, &tex_, kAspect)) { v.sig = sig; texView_ = want; }
+    if (gfx::renderView(flow.room(), v.cam, &tex_, kAspect)) { v.sig = sig; texView_ = want; lamps_ = flow.lamps(); }
 }
 
 // ---------------------------------------------------------------------------------------------------- the screen
@@ -362,7 +383,7 @@ void TablePad::brackets(const Rect& r, u32 c, float t, float z) {
 void TablePad::draw(const TableFlow& flow, const PlayerMenu& menu, int secondsLeft, float dt, const char* devLine) {
     t_ += dt;
     const bool on = prompt_ != Prompt::None;
-    fade_ = on ? std::min(1.f, fade_ + dt / .3f) : std::max(0.f, fade_ - dt * 8.f);
+    fade_ = stays_ ? 1.f : on ? std::min(1.f, fade_ + dt / .3f) : std::max(0.f, fade_ - dt * 8.f);
     C2D_TextBufClear(buf_);
     C2D_TargetClear(gfx::bottomTarget(), rgba(0, 0, 0));
     C2D_SceneBegin(gfx::bottomTarget());
@@ -374,7 +395,7 @@ void TablePad::draw(const TableFlow& flow, const PlayerMenu& menu, int secondsLe
             C2D_DrawRectSolid(0, 0, .11f, 1, 1, 0);   // back to plain colour mode before the glyphs
         }
         const float pulse = .5f + .5f * std::sin(t_ * 5.f);
-        for (const Target& t : targets(flow)) {
+        if (!stays_) for (const Target& t : targets(flow)) {
             const bool chosen = t.value == (press_ >= 0 ? press_ : cursor_);
             const Dir d = (Dir)t.value;
             const std::string who = last_ == Prompt::Aim || (last_ == Prompt::Jammer && t.value) ? flow.name(seatAt(flow.me(), d)) : "";
@@ -408,10 +429,11 @@ void TablePad::draw(const TableFlow& flow, const PlayerMenu& menu, int secondsLe
             default: break;
             }
         }
+        if (!stays_) itemText(flow);
         if (secondsLeft >= 0 && on) {   // the referee's clock
             char s[16];
             std::snprintf(s, sizeof s, "%d", secondsLeft);
-            text(dot_, s, 312, 216, .7f, secondsLeft <= 5 ? kRed : kMint, 2);
+            text(dot_, s, 312, 8, .7f, secondsLeft <= 5 ? kRed : kMint, 2);
         }
         const float k = fade_ * fade_ * (3.f - 2.f * fade_);
         if (k < .999f) C2D_DrawRectSolid(0, 0, .9f, 320, 240, rgba(0, 0, 0, (int)((1.f - k) * 255)));
@@ -420,41 +442,18 @@ void TablePad::draw(const TableFlow& flow, const PlayerMenu& menu, int secondsLe
     if (devLine && *devLine) text(dot_, devLine, 4, 228, .32f, rgba(196, 160, 92, 200), 0);
 }
 
-// Placed and sized as the single-player game's (Flow::itemTexts).
-void TablePad::itemTexts(const TableFlow& flow, std::vector<gfx::Text2D>& out) const {
+// The name and description of what is chosen, as in the single-player game.
+void TablePad::itemText(const TableFlow& flow) {
     if (prompt_ != Prompt::Turn && prompt_ != Prompt::Steal) return;
     const int v = press_ >= 0 ? press_ : cursor_;
     if (v < 0) return;
-    std::string name, desc;
     if (prompt_ == Prompt::Turn && v == TableFlow::kGun) {
-        name = flow.text()(flow.data().w("mp_pickup indicator shotgun.itemName"));
-        desc = flow.text()(flow.data().w("mp_pickup indicator shotgun.itemDescription"));
-    } else {
-        const Item it = prompt_ == Prompt::Turn ? flow.itemAt(flow.me(), v) : flow.itemAt(v / 8, v % 8);
-        name = flow.itemName(it);
-        desc = flow.itemText(it);
+        descStrip(receipt_, buf_, flow.text()(flow.data().w("mp_pickup indicator shotgun.itemName")),
+                  flow.text()(flow.data().w("mp_pickup indicator shotgun.itemDescription")));
+        return;
     }
-    auto add = [&](const std::string& s, float y, float px, float sh) {
-        gfx::Text2D t;
-        std::snprintf(t.s, sizeof t.s, "%s", s.c_str());
-        t.x = 480.f;
-        t.y = y;
-        t.px = px;
-        t.center = true;
-        t.shadowX = -sh;
-        t.shadowY = sh;
-        out.push_back(t);
-    };
-    for (size_t at; (at = desc.find("\\n")) != std::string::npos;) desc.replace(at, 2, "\n");
-    add(name, 372.f, 34.f, 1.5f);
-    float y = 414.f;
-    for (size_t a = 0; a <= desc.size();) {
-        size_t b = desc.find('\n', a);
-        if (b == std::string::npos) b = desc.size();
-        if (b > a) add(desc.substr(a, b - a), y, 24.f, 2.f);
-        y += 24.f * 1.2f;
-        a = b + 1;
-    }
+    const Item it = prompt_ == Prompt::Turn ? flow.itemAt(flow.me(), v) : flow.itemAt(v / 8, v % 8);
+    if (it != Item::None) descStrip(receipt_, buf_, flow.itemName(it), flow.itemText(it));
 }
 
 } // namespace br::ui

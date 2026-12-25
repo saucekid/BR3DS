@@ -16,6 +16,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -70,8 +71,8 @@ DVLB_s* g_shadowDvlb = nullptr;
 shaderProgram_s g_shadowProg;
 int g_sLocProj, g_sLocMV, g_sLocDepth;
 constexpr int kShadowSize = 256;
-C3D_Tex g_shadowTex;
-C3D_RenderTarget* g_shadowTarget = nullptr;
+C3D_Tex g_shadowTex[2];         // 0: what the lamps shine through; 1: halfway through the blur
+C3D_RenderTarget* g_shadowTarget[2] = {};
 bool g_shadowActive = false;
 float g_shadowRows[3][4];   // world -> (s*d, t*d, d)
 Mat34 g_shadowView;
@@ -94,7 +95,7 @@ fmt::Vertex* g_quad = nullptr;
 Settings g_settings;
 Stats g_stats;
 
-struct SkinBuf { fmt::Vertex* verts = nullptr; int count = 0; uint32_t serial = ~0u; };
+struct SkinBuf { fmt::Vertex* verts = nullptr; int count = 0; uint32_t serial = ~0u, frame = 0; };
 std::unordered_map<const Scene*, std::unordered_map<int, std::vector<SkinBuf>>> g_skin;
 uint32_t g_frame = 0;
 
@@ -220,11 +221,11 @@ void setupBakedStages(float k, float alpha) {
     g_stage0Const = c0;
 }
 
-void setupLightStages(bool lit, const Color& albedo) {
+void setupLightStages(bool lit, const Color& albedo, bool phosphor = false) {
     // The multiplayer room is dim: there the light multiplies the texture before it is squared. Squared first, a dark
     // texture is down to a few of the combiner's 256 steps, and each channel's rounding came out as coloured patches.
     const bool dim = lit && g_dimTable;
-    int mode = dim ? 2 : lit ? 0 : 1;
+    int mode = dim ? 2 : lit ? 0 : phosphor ? 3 : 1;
     u32 c0 = rgba(1, 1, 1, albedo.w);
     u32 c1 = lit ? 0xFFFFFFFF : rgba(toLinear(albedo.x), toLinear(albedo.y), toLinear(albedo.z), 1);
     if (mode != g_stage01) {
@@ -248,6 +249,8 @@ void setupLightStages(bool lit, const Color& albedo) {
             C3D_TexEnvFunc(e1, C3D_RGB, GPU_MULTIPLY_ADD);
             C3D_TexEnvScale(e1, C3D_RGB, GPU_TEVSCALE_4);
         } else {
+            // a display's texture is green or white all over, the shape in its alpha: the colour here takes its place
+            if (phosphor) C3D_TexEnvSrc(e, C3D_RGB, GPU_CONSTANT, GPU_CONSTANT, GPU_PRIMARY_COLOR);
             C3D_TexEnvSrc(e1, C3D_RGB, GPU_PREVIOUS, GPU_CONSTANT, GPU_PRIMARY_COLOR);
             C3D_TexEnvFunc(e1, C3D_RGB, GPU_MODULATE);
         }
@@ -331,6 +334,7 @@ float gpuEstimateMsImpl(const Stats& s) {
     return (float)(ns / 1e6);
 }
 std::vector<Draw> g_opaque, g_alpha;
+static std::vector<Draw*> g_opaqueOrder, g_alphaOrder;   // sorted: the draws themselves are large and stay put
 static C3D_LightLut g_specLut;
 static bool g_specOn = false;
 static const std::vector<Puff>* g_puffs = nullptr;
@@ -348,6 +352,9 @@ int g_topWiped = -1;   // the frame that last cleared the top screen
 // How far glowing display colours are mixed toward white (matched by eye to the original's counter).
 constexpr float kMint[3] = {.497f, .533f, .516f};   // the multiplayer table's green lights: on screen the single-player counter's 220, 252, 236
 constexpr float kPhosphorWhite = 0.51f;
+// Pure green on a display, after the original's tone curve and its colours kept at 0.26: 219, 255, 182 in its frames
+// (the counter's writing and lines, all of the terminal); the counter's symbols, white under their glow, 219, 255, 219.
+constexpr float kPhosphor[3] = {.506f, 1.f, .418f}, kPhosphorSymbol[3] = {.506f, 1.f, .477f};
 
 bool visibleAABB(const Mat34& viewModel, const Vec3& lo, const Vec3& hi, float tanY, float tanX, float znear, float zfar, float& depthOut) {
     Vec3 c = (lo + hi) * 0.5f, e = (hi - lo) * 0.5f;
@@ -365,6 +372,40 @@ bool visibleAABB(const Mat34& viewModel, const Vec3& lo, const Vec3& hi, float t
     return true;
 }
 
+// Where a skinned mesh can be, in its skeleton's space: its bones, each with the reach of the vertices it moves.
+static void skinBounds(const Scene& scene, const Node& n, Vec3& lo, Vec3& hi) {
+    static std::unordered_map<const Mesh*, std::vector<float>> reaches;   // per bind; below 0: moves nothing
+    const Mesh& mesh = scene.meshes()[n.mesh];
+    const Skin& skin = scene.skins()[n.skin];
+    const Node& sk = scene.node(n.skeletonNode);
+    std::vector<float>& reach = reaches[&mesh];
+    if (reach.size() != skin.binds.size()) {
+        reach.assign(skin.binds.size(), -1.f);
+        for (int s = 0; s < mesh.surfaceCount; s++) {
+            const Surface& surf = scene.surfaces()[mesh.firstSurface + s];
+            if (surf.skinBones) for (int v = 0; v < surf.vtxCount; v++) for (int k = 0; k < 4; k++) {
+                const int b = surf.skinBones[v * 4 + k];
+                if (surf.skinWeights[v * 4 + k] <= 0.f || b >= (int)reach.size()) continue;
+                const float* p = surf.verts[v].pos;
+                reach[b] = std::max(reach[b], length(skin.binds[b].pose.xform({p[0], p[1], p[2]})));
+            }
+        }
+    }
+    lo = {1e9f, 1e9f, 1e9f};
+    hi = {-1e9f, -1e9f, -1e9f};
+    for (size_t b = 0; b < reach.size(); b++) {
+        if (reach[b] < 0.f) continue;
+        const int bi = skin.binds[b].bone;
+        if (bi < 0 || bi >= (int)sk.bones.size()) { lo = {-1e4f, -1e4f, -1e4f}; hi = {1e4f, 1e4f, 1e4f}; return; }   // looked up by name: not worth it
+        const Mat34& g = sk.bones[bi].global;
+        const float size = std::max({length(g.basis({1, 0, 0})), length(g.basis({0, 1, 0})), length(g.basis({0, 0, 1}))});
+        const Vec3 o = g.origin();
+        const float r = reach[b] * size;
+        for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], o[k] - r); hi[k] = std::max(hi[k], o[k] + r); }
+    }
+    if (hi.x < lo.x) { lo = {-1e4f, -1e4f, -1e4f}; hi = {1e4f, 1e4f, 1e4f}; }
+}
+
 void skinNode(const Scene& scene, const Node& n, std::vector<SkinBuf>& bufs) {
     const Mesh& mesh = scene.meshes()[n.mesh];
     if ((int)bufs.size() != mesh.surfaceCount) bufs.resize(mesh.surfaceCount);
@@ -372,6 +413,12 @@ void skinNode(const Scene& scene, const Node& n, std::vector<SkinBuf>& bufs) {
     bool upToDate = true;
     for (const SkinBuf& b : bufs) upToDate &= (b.verts && b.serial == sk.poseSerial);
     if (upToDate) return;
+    // an Old 3DS: every other frame, half of them in each (one posed for the first time does not wait)
+    if (g_settings.lean && !bufs.empty() && bufs[0].verts && bufs[0].serial != ~0u && g_frame - bufs[0].frame < 2) {
+        static std::unordered_map<const Node*, int> turn;   // whose frame is it: everybody in order of appearance
+        const int mine = turn.try_emplace(&sk, (int)turn.size()).first->second;
+        if ((g_frame + mine) & 1) return;
+    }
     u64 ts = svcGetSystemTick();
     const Skin& skin = scene.skins()[n.skin];
     static std::vector<Mat34> pal;
@@ -386,9 +433,15 @@ void skinNode(const Scene& scene, const Node& n, std::vector<SkinBuf>& bufs) {
             pal[b] = sk.bones[bi].global * skin.binds[b].pose;
         }
     }
+    // the light on a character is worked out where the skeleton stands, once turned into its space (an even scale)
+    const Vec3 ax = sk.world.basis({1, 0, 0}), ay = sk.world.basis({0, 1, 0}), az = sk.world.basis({0, 0, 1});
+    const float s2 = std::max(1e-12f, dot(ax, ax)), size = std::sqrt(s2);
+    const auto turned = [&](const Vec3& v) { return Vec3{dot(ax, v), dot(ay, v), dot(az, v)}; };
+    const Vec3 lampAt = turned(g_bakedLamp - sk.world.origin()) * (1.f / s2), moonDir = turned(g_bakedDir) * (1.f / size);
     for (int s = 0; s < mesh.surfaceCount; s++) {
         const Surface& surf = scene.surfaces()[mesh.firstSurface + s];
         SkinBuf& sb = bufs[s];
+        sb.frame = g_frame;
         if (!sb.verts || sb.count != surf.vtxCount) {
             if (sb.verts) linearFree(sb.verts);
             g_stats.skinAllocs++;
@@ -420,11 +473,11 @@ void skinNode(const Scene& scene, const Node& n, std::vector<SkinBuf>& bufs) {
             }
             fmt::Vertex& dst = sb.verts[v];
             dst.pos[0] = op.x; dst.pos[1] = op.y; dst.pos[2] = op.z;
-            Vec3 nz = normalize(on) * 127.f;
-            if (baked) {   // the light on it instead, as the corners of what stands still carry it
-                const Vec3 w = normalize(sk.world.basis(on));
-                Vec3 to = g_bakedLamp - sk.world.xform(op);
-                const float d = std::max(.01f, length(to)), a = std::max(0.f, -dot(w, g_bakedDir)), b = std::max(0.f, dot(w, to) / d) / d;
+            Vec3 nz = normalize(on);
+            if (!baked) nz = nz * 127.f;
+            else {   // the light on it instead, as the corners of what stands still carry it
+                const Vec3 w = nz, to = lampAt - op;
+                const float l = std::max(1e-6f, length(to)), d = std::max(.01f, l * size), a = std::max(0.f, -dot(w, moonDir)), b = std::max(0.f, dot(w, to) / l) / d;
                 Vec3 c = g_bakedMoon * a + g_bakedLampCol * (b * g_bakedFlicker);
                 const float grey = (c.x + c.y + c.z) / 3.f;
                 for (int k = 0; k < 3; k++) nz[k] = clampf(grey + (c[k] - grey) * .3f, 0.f, 1.f) * 254.f - 127.f;
@@ -446,6 +499,10 @@ struct SceneCache {
 };
 std::unordered_map<const Scene*, SceneCache> g_cache;
 
+// the lights picked for a node, and for what (lightMaskFor)
+struct MaskMemo { uint32_t lights = 0, mask = 0, layers = 0; Mat34 world; };
+static std::unordered_map<const Node*, MaskMemo> g_maskMemo;
+
 // A scene going away (the title's menu scene is rebuilt on every visit): its cache and skinned vertex buffers with
 // it. Kept, they leaked linear memory on each visit, and a new scene at the same address picked up the old cache.
 void forgetScene(const Scene* s) {
@@ -456,6 +513,7 @@ void forgetScene(const Scene* s) {
         g_skin.erase(it);
     }
     g_cache.erase(s);
+    g_maskMemo.clear();
 }
 
 SceneCache& cacheFor(const Scene& scene) {
@@ -596,7 +654,31 @@ void assignShadows() {
 }
 
 // The best 8 candidates for an object (layers, then the light reaching its bounds), as a candidate mask.
+// They depend on the lights and on where the object is: kept from frame to frame for what stands still.
+static uint32_t g_lightsKey = 1;   // what g_lc holds (keyLights)
+static void keyLights() {
+    uint32_t h = 2166136261u;
+    auto mix = [&h](const void* p, size_t n) {
+        const uint32_t* w = (const uint32_t*)p;
+        for (size_t i = 0; i < n / 4; i++) h = (h ^ w[i]) * 16777619u;
+    };
+    for (int k = 0; k < g_lcCount; k++) {
+        const LCand& l = g_lc[k];
+        mix(&l.node, 4); mix(&l.wpos, sizeof l.wpos); mix(&l.lutE, 4); mix(&l.range, 4); mix(&l.atten, 4); mix(&l.cull, 4);
+    }
+    mix(&g_lightCap, 4);
+    const float lean = g_settings.lean ? g_settings.leanLight : 0.f;
+    mix(&lean, 4);
+    g_lightsKey = h ? h : 1;
+}
+static uint32_t pickLights(const Node& n, const Mat34& world, const Vec3& bmin, const Vec3& bmax);
 uint32_t lightMaskFor(const Scene&, const Node& n, const Mat34& world, const Vec3& bmin, const Vec3& bmax) {
+    MaskMemo& m = g_maskMemo[&n];
+    if (m.lights == g_lightsKey && m.layers == n.layers && std::memcmp(&m.world, &world, sizeof world) == 0) return m.mask;
+    m.lights = g_lightsKey; m.layers = n.layers; m.world = world;
+    return m.mask = pickLights(n, world, bmin, bmax);
+}
+static uint32_t pickLights(const Node& n, const Mat34& world, const Vec3& bmin, const Vec3& bmax) {
     Vec3 lc = (bmin + bmax) * 0.5f, he = (bmax - bmin) * 0.5f;
     Vec3 c = world.xform(lc);
     float r = length(world.basis(he));
@@ -615,6 +697,19 @@ uint32_t lightMaskFor(const Scene&, const Node& n, const Mat34& world, const Vec
     }
     uint32_t mask = 0;
     for (int i = 0; i < nb; i++) mask |= 1u << best[i].k;
+    if (g_settings.lean && nb > 1) {
+        // what each brings where the object is nearest to it; the least go, up to a small share of the whole
+        float sum = 0.f;
+        for (int i = 0; i < nb; i++) {
+            const LCand& l = g_lc[best[i].k];
+            g_lutDecay = l.atten;
+            best[i].v = lutFunc(std::max(.5f, length(l.wpos - c) - r), l.range, l.lutE) * std::max({l.cr, l.cg, l.cb});
+            sum += best[i].v;
+        }
+        std::sort(best, best + nb, [](const S& a, const S& b) { return a.v < b.v; });
+        float gone = 0.f;
+        for (int i = 0; i < nb - 1 && (gone += best[i].v) <= sum * g_settings.leanLight; i++) mask &= ~(1u << best[i].k);
+    }
     return mask;
 }
 
@@ -709,9 +804,10 @@ void bindTexture(const Material* m) {
 // a thick fog standing in for Godot's HDR fog (drawTop): unshaded materials (the title's logo) are kept out of it
 static bool g_fogThick = false;
 
-void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alpha) {
+void drawList(Scene& scene, std::vector<Draw*>& list, const Mat34& view, bool alpha) {
     int fogState = -1;
-    for (Draw& d : list) {
+    for (Draw* dp : list) {
+        Draw& d = *dp;
         const Material* m = d.mat;
         if (g_fogThick) {
             int want = (m && (m->flags & MF_UNSHADED)) ? 0 : 1;
@@ -821,8 +917,14 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
                 }
                 const bool green = m->emission.y > m->emission.x && m->emission.y > m->emission.z;
                 for (float& c : e) c = std::min(1.f, c * m->emissionEnergy) * (1 - w) + w;
+                if (!g_dimTable && green && m->emission.x + m->emission.z < .1f) {
+                    const float* k = m->albedoTex >= 0 ? kPhosphorSymbol : kPhosphor;
+                    e[0] = k[0]; e[1] = k[1]; e[2] = k[2];
+                }
                 if (g_dimTable && green) { e[0] = kMint[0]; e[1] = kMint[1]; e[2] = kMint[2]; }
                 albedo = {e[0], e[1], e[2], albedo.w};
+            } else if (m && (m->flags & MF_PHOSPHOR)) {
+                albedo = {kPhosphor[0], kPhosphor[1], kPhosphor[2], albedo.w};
             } else if (m && (m->flags & MF_EMISSION)) {
                 albedo.x = std::max(albedo.x, m->emission.x * m->emissionEnergy);
                 albedo.y = std::max(albedo.y, m->emission.y * m->emissionEnergy);
@@ -885,7 +987,7 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
             }
         } else {
             setupGradingStages(g_gradeB, g_gradeC, 1.f, g_gradeOn);
-            setupLightStages(!unshaded, albedo);
+            setupLightStages(!unshaded, albedo, m && (m->flags & MF_PHOSPHOR));
         }
         if (!vtx && !baked && g_ds.colour[0] != 0.f) {
             g_ds.colour[0] = 0.f;
@@ -976,10 +1078,15 @@ void drawList(Scene& scene, std::vector<Draw>& list, const Mat34& view, bool alp
     }
 }
 
-// ---------------------------------------------------------------- shadow map
-// One perspective shadow map from the table's main overhead light ("light_tabletop interior"), looking
-// straight down. Lights that cast shadows in the original are attenuated by it (docs/decisions.md).
-struct Caster { const fmt::Vertex* verts; const Surface* surf; Mat34 world; uint32_t serial; };
+// ------------------------------------------------------------------- shadows
+// The outlines of what stands on the table, as the lamps over it throw them on the table top: drawn from between the
+// lamps onto that plane, dark on white, then blurred. The strongest lamps shine through this picture (the lighting
+// multiplies them by it, projected as they shine), so only what lies under them gets shadows: what throws them takes
+// none, being drawn into the picture itself. An ordinary texture on purpose: the PICA's own depth shadows left dark
+// patches on small round things, and emulators hardly show them.
+struct Caster { const fmt::Vertex* verts; const Surface* surf; Mat34 world; uint32_t serial; float gap; };   // gap: between it and the table
+std::vector<const Node*> g_casterNodes;   // sorted, once all are in
+float g_shadowLampY = 0.f;
 uint64_t g_shadowHash = 0;
 std::vector<Caster> g_casters;
 Vec3 g_shadowFocus{-2.f, 0.f, 0.f};   // table centre (top surface)
@@ -991,7 +1098,7 @@ std::vector<char> g_underNode;
 
 void renderShadowMap(Scene& scene, SceneCache& cache) {
     g_shadowActive = false;
-    if (!g_settings.shadows || !g_shadowTarget) return;
+    if (!g_settings.shadows || !g_shadowTarget[0]) return;
     if (!g_tableGiven && g_tableScene != &scene && scene.find("tabletop parent/main tabletop") >= 0) {
         g_tableFound = true;
         g_tableScene = &scene;
@@ -1027,10 +1134,10 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
         Vec3 o = n.world.origin();
         // only the lights hanging over the table: near it, above it, and actually reaching it
         if (length(o - g_shadowFocus) > std::min(n.lightRange, 15.f) || o.y < g_shadowFocus.y + 1.f) continue;
-        acc += o * n.lightEnergy;
-        wsum += n.lightEnergy;
-        // the strongest few take the map, ranked by peak (steady through a flicker), ties by node
+        // by their peaks, so that a flickering lamp doesn't move the shadows; the strongest few take them, ties by node
         float pk = std::max(cache.peak[i], n.lightEnergy);
+        acc += o * pk;
+        wsum += pk;
         int at = nsl;
         while (at > 0 && (sl[at - 1].peak < pk || (sl[at - 1].peak == pk && sl[at - 1].node > i))) at--;
         if (at >= want) continue;
@@ -1049,22 +1156,19 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
     lw.m[0][2] = 0; lw.m[1][2] = 1; lw.m[2][2] = 0;     // Z (camera looks along -Z = down)
     lw.m[0][3] = lp.x; lw.m[1][3] = lp.y; lw.m[2][3] = lp.z;
     g_shadowView = inverse(lw);
-    float fov = deg2rad(g_settings.shadowFov), znear = 0.3f, zfar = g_settings.shadowFar;
-    float f = 1.f / std::tan(fov * 0.5f);
-    float S[3][3] = {{0.5f * f / zfar, 0, -0.5f / zfar}, {0, 0.5f * f / zfar, -0.5f / zfar}, {0, 0, -1.f / zfar}};
+    g_shadowLampY = lp.y;
+    // the frustum that ends exactly at the table's edges: its picture lies on the table without any distortion
+    const float top = g_tableMax.y, h0 = lp.y - top;
+    const float x0 = g_tableMin.x - lp.x, x1 = g_tableMax.x - lp.x, y0 = lp.z - g_tableMax.z, y1 = lp.z - g_tableMin.z;
+    const float S[3][3] = {{h0 / (x1 - x0), 0, x0 / (x1 - x0)}, {0, h0 / (y1 - y0), y0 / (y1 - y0)}, {0, 0, -1.f}};   // (s*w, t*w, w)
     for (int r = 0; r < 3; r++)
         for (int k = 0; k < 4; k++)
-            g_shadowRows[r][k] = S[r][0] * g_shadowView.m[0][k] + S[r][1] * g_shadowView.m[1][k] + S[r][2] * g_shadowView.m[2][k];
-
-    {
-        int fm = g_settings.shadowFlip;
-        if (fm == 4) for (int k = 0; k < 4; k++) std::swap(g_shadowRows[0][k], g_shadowRows[1][k]);
-        if (fm == 1 || fm == 3) for (int k = 0; k < 4; k++) g_shadowRows[1][k] = g_shadowRows[2][k] - g_shadowRows[1][k];
-        if (fm == 2 || fm == 3) for (int k = 0; k < 4; k++) g_shadowRows[0][k] = g_shadowRows[2][k] - g_shadowRows[0][k];
-    }
+            g_shadowRows[r][k] = (S[r][0] * g_shadowView.m[0][k] + S[r][1] * g_shadowView.m[1][k] + S[r][2] * g_shadowView.m[2][k]) / h0;
+    const float tanH = std::max({-x0, x1, -y0, y1, .1f}) / h0, znear = 0.3f, zfar = h0 + 1.f;
+    constexpr float kHigh = .6f;   // of the way up to the lamps: no shadow from there any more
     // casters: opaque/scissor meshes inside the light frustum
     g_casters.clear();
-    float tanH = std::tan(fov * 0.5f);
+    g_casterNodes.clear();
     auto& skinMap = g_skin[&scene];
     for (int i : cache.meshNodes) {
         const Node& n = scene.node(i);
@@ -1072,7 +1176,7 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
         bool skinned = n.skin >= 0 && n.skeletonNode >= 0;
         const Mat34& world = skinned ? scene.node(n.skeletonNode).world : n.world;
         const Mesh& mesh = scene.meshes()[n.mesh];
-        float depth;
+        float depth, gap = 1.f;
         if (!skinned) {
             Mat34 lvm = g_shadowView * world;
             if (!visibleAABB(lvm, mesh.aabbMin, mesh.aabbMax, tanH, tanH, znear, zfar, depth)) continue;
@@ -1083,9 +1187,12 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
             Vec3 wc = world.xform((mesh.aabbMin + mesh.aabbMax) * 0.5f), we;
             for (int r = 0; r < 3; r++)
                 we[r] = std::fabs(world.m[r][0]) * e.x + std::fabs(world.m[r][1]) * e.y + std::fabs(world.m[r][2]) * e.z;
-            if (wc.y + we.y < g_tableMax.y + 0.02f) continue;
+            // (the round table's ring stands higher than the felt around it: the lids in it are part of its surface)
+            if (wc.y + we.y < g_tableMax.y + (g_tableGiven ? .3f : .02f)) continue;
             if (wc.x + we.x < g_tableMin.x || wc.x - we.x > g_tableMax.x || wc.z + we.z < g_tableMin.z || wc.z - we.z > g_tableMax.z) continue;
             if (we.x > 6.f && we.z > 6.f) continue;   // room-sized geometry (ceilings, the table itself)
+            gap = wc.y - std::min(we.y, 1.5f) - top;   // by its middle, if it hangs down from high up
+            if (gap > h0 * kHigh) continue;   // the cables under the ceiling
         }
         if (skinned) skinNode(scene, n, skinMap[i]);
         for (int s = 0; s < mesh.surfaceCount; s++) {
@@ -1096,7 +1203,8 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
             if (m && (m->flags & (MF_ALPHA | MF_ADD | MF_SHADER | MF_UNSHADED))) continue;
             const fmt::Vertex* cv = skinned ? skinMap[i][s].verts : surf.verts;
             if (!cv) continue;   // a skinned buffer that could not be allocated
-            g_casters.push_back({cv, &surf, world, skinned ? scene.node(n.skeletonNode).poseSerial : 0u});
+            g_casters.push_back({cv, &surf, world, skinned ? scene.node(n.skeletonNode).poseSerial : 0u, gap});
+            g_casterNodes.push_back(&n);
         }
     }
 
@@ -1111,18 +1219,23 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
                 const Mesh& mesh = p.scene->meshes()[n.mesh];
                 float depth;
                 if (!visibleAABB(g_shadowView * world, mesh.aabbMin, mesh.aabbMax, tanH, tanH, znear, zfar, depth)) continue;
+                const Vec3 e = (mesh.aabbMax - mesh.aabbMin) * 0.5f;
+                const float gap = world.xform((mesh.aabbMin + mesh.aabbMax) * 0.5f).y - top -
+                                  (std::fabs(world.m[1][0]) * e.x + std::fabs(world.m[1][1]) * e.y + std::fabs(world.m[1][2]) * e.z);
+                if (gap > h0 * kHigh) continue;
                 for (int s = 0; s < mesh.surfaceCount; s++) {
                     const Surface& surf = p.scene->surfaces()[mesh.firstSurface + s];
                     int mi = n.matOverride >= 0 ? n.matOverride
                            : (s < (int)n.surfOverride.size() && n.surfOverride[s] >= 0) ? n.surfOverride[s] : surf.material;
                     const Material* m = mi >= 0 ? &p.scene->materials()[mi] : nullptr;
                     if (m && (m->flags & (MF_ALPHA | MF_ADD | MF_SHADER | MF_UNSHADED))) continue;
-                    g_casters.push_back({surf.verts, &surf, world, 0u});
+                    g_casters.push_back({surf.verts, &surf, world, 0u, gap});
+                    g_casterNodes.push_back(&n);
                 }
             }
         }
     }
-    if (g_settings.shadowNoCasters) g_casters.clear();
+    std::sort(g_casterNodes.begin(), g_casterNodes.end());
     // Re-render only when something that casts moved (most frames at the table are static).
     uint64_t h = 1469598103934665603ull;
     auto mix = [&h](const void* p, size_t n) {
@@ -1138,71 +1251,102 @@ void renderShadowMap(Scene& scene, SceneCache& cache) {
     }
     g_shadowActive = true;
     if (h == g_shadowHash) { g_stats.shadowDraws = 0; return; }
-    // hardware: the map costs several passes over every caster; when things move (the dealer's idle bob) it is
-    // redrawn every other frame, the map a frame behind in between
-    static unsigned shadowFrame = 0;
-    if ((shadowFrame++ & 1) && g_shadowHash != 0) { g_stats.shadowDraws = 0; return; }
     g_shadowHash = h;
 
-    C3D_RenderTargetClear(g_shadowTarget, C3D_CLEAR_COLOR, 0xFFFFFFFF, 0);
-    C3D_FrameDrawOn(g_shadowTarget);
+    C3D_RenderTargetClear(g_shadowTarget[0], C3D_CLEAR_COLOR, 0xFFFFFFFF, 0);
+    C3D_FrameDrawOn(g_shadowTarget[0]);
+    C3D_FogGasMode(GPU_NO_FOG, GPU_PLAIN_DENSITY, false);   // still on from the last picture; the next sets its own
     C3D_BindProgram(&g_shadowProg);
     C3D_SetAttrInfo(&g_attr);
     C3D_LightEnvBind(nullptr);
-    C3D_FragOpMode(GPU_FRAGOPMODE_SHADOW);
-    C3D_DepthMap(false, -1.0f, 0.0f);     // W-buffer: depth = interpolated clip z (linear)
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_CullFace(GPU_CULL_NONE);
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
-    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_ColorLogicOp(GPU_LOGICOP_COPY);
     for (int i = 0; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
     C3D_TexEnvBufUpdate(C3D_RGB, 0);
     C3D_TexEnv* e = C3D_GetTexEnv(0);
     C3D_TexEnvSrc(e, C3D_Both, GPU_CONSTANT, GPU_CONSTANT, GPU_CONSTANT);
     C3D_TexEnvFunc(e, C3D_Both, GPU_REPLACE);
+    // the darkest wins where outlines overlap
+    C3D_AlphaBlend(GPU_BLEND_MIN, GPU_BLEND_MIN, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ONE);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, g_sLocDepth, -1.f / zfar, 0, 0, 0);
-    C3D_Mtx base;
-    Mtx_Persp(&base, fov, 1.0f, znear, zfar, false);
-    // Pass 0 writes depth (green 0 = full shadow). Penumbra passes shift the casters by a few texels in
-    // light space and write a partial "lit" intensity (green > 0): the hardware keeps the minimum, and
-    // a lit sample returns that intensity, which gives a soft gradient around each shadow.
-    struct Pass { float dx, dy; u8 green; };
-    float o1 = g_settings.shadowSoftness * 2.f / kShadowSize, o2 = o1 * 2.f;
-    const Pass passes[] = {
-        {0, 0, 0},
-        {o1, 0, 120}, {-o1, 0, 120}, {0, o1, 120}, {0, -o1, 120},
-        {o2, o2, 190}, {-o2, o2, 190}, {o2, -o2, 190}, {-o2, -o2, 190},
-    };
-    // the centre and the four near offsets: the outer ring added little but cost 4 more passes over every caster
-    int npass = g_settings.shadowSoftness > 0.f ? 5 : 1;
-    int draws = 0;
-    for (int pi = 0; pi < npass; pi++) {
-        const Pass& ps = passes[pi];
-        C3D_TexEnvColor(e, 0xFF000000u | ((u32)ps.green << 8));
-        C3D_Mtx proj = base;
-        // clip.x += dx * clip.w  (row 3 of a perspective matrix is (0,0,-1,0))
-        for (int c = 0; c < 4; c++) {
-            proj.r[0].c[3 - c] += ps.dx * proj.r[3].c[3 - c];
-            proj.r[1].c[3 - c] += ps.dy * proj.r[3].c[3 - c];
-        }
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_sLocProj, &proj);
-        for (const Caster& c : g_casters) {
-            C3D_Mtx mv;
-            toC3D(g_shadowView * c.world, mv);
-            C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_sLocMV, &mv);
-            C3D_BufInfo* bi = C3D_GetBufInfo();
-            BufInfo_Init(bi);
-            BufInfo_Add(bi, c.verts, sizeof(fmt::Vertex), 3, 0x210);
-            C3D_DrawElements(GPU_TRIANGLES, c.surf->idxCount, C3D_UNSIGNED_SHORT, c.surf->indices);
-            g_stats.gpu[GF_SHADOW_VERTS] += c.surf->idxCount;
-            draws++;
-        }
+    C3D_Mtx proj;
+    Mtx_Zeros(&proj);
+    for (int k = 0; k < 3; k++) {   // clip = 2 (s, t) w - w
+        proj.r[0].c[3 - k] = 2.f * S[0][k] - S[2][k];
+        proj.r[1].c[3 - k] = 2.f * S[1][k] - S[2][k];
+        proj.r[3].c[3 - k] = S[2][k];
     }
-    g_stats.shadowDraws = draws;
-    g_stats.gpu[GF_SHADOW_PIX] += (double)npass * kShadowSize * kShadowSize;
-    C3D_FragOpMode(GPU_FRAGOPMODE_GL);
-    C3D_DepthMap(true, -1.0f, 0.0f);
-    C3D_TexEnvInit(e);
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_sLocProj, &proj);
+    auto grey = [](float v) { u32 c = (u32)(clampf(v, 0.f, 1.f) * 255.f + 0.5f); return 0xFF000000u | c << 16 | c << 8 | c; };
+    for (const Caster& c : g_casters) {
+        // the higher over the table, the fainter: the lamps are wide, and there are several
+        e = C3D_GetTexEnv(0);   // fetched again after every draw: only that makes citro3d send the change
+        C3D_TexEnvColor(e, grey(1.f - g_settings.shadowDark * clampf(1.f - c.gap / (h0 * kHigh), 0.f, 1.f)));
+        C3D_Mtx mv;
+        toC3D(g_shadowView * c.world, mv);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_sLocMV, &mv);
+        C3D_BufInfo* bi = C3D_GetBufInfo();
+        BufInfo_Init(bi);
+        BufInfo_Add(bi, c.verts, sizeof(fmt::Vertex), 3, 0x210);
+        C3D_DrawElements(GPU_TRIANGLES, c.surf->idxCount, C3D_UNSIGNED_SHORT, c.surf->indices);
+        g_stats.gpu[GF_SHADOW_VERTS] += c.surf->idxCount;
+    }
+    g_stats.shadowDraws = (int)g_casters.size();
+    g_stats.gpu[GF_SHADOW_PIX] += (double)kShadowSize * kShadowSize;
+
+    // the blur: there and back, each time the mean of four places around, further apart the second time
+    if (g_settings.shadowSoftness > 0.f && g_shadowTarget[1]) {
+        C3D_BindProgram(&g_prog);
+        C3D_Mtx ortho, id;
+        Mtx_Ortho(&ortho, 0.f, 400.f, 0.f, 240.f, -1.f, 1.f, true);
+        Mtx_Identity(&id);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locProj, &ortho);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g_locMV, &id);
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, g_locUV, 1, 1, 0, 0);
+        e = C3D_GetTexEnv(0);
+        C3D_TexEnvSrc(e, C3D_Both, GPU_TEXTURE0, GPU_CONSTANT, GPU_CONSTANT);
+        C3D_TexEnvFunc(e, C3D_Both, GPU_MODULATE);
+        C3D_TexEnvColor(e, 0x40404040);
+        C3D_BufInfo* bi = C3D_GetBufInfo();
+        BufInfo_Init(bi);
+        BufInfo_Add(bi, g_quad, sizeof(fmt::Vertex), 3, 0x210);
+        for (int pass = 0; pass < 2; pass++) {
+            C3D_RenderTarget* to = g_shadowTarget[pass ^ 1];
+            C3D_FrameDrawOn(to);
+            C3D_TexBind(0, &g_shadowTex[pass]);
+            const float o = (pass ? 2.4f : 1.2f) * g_settings.shadowSoftness / kShadowSize;
+            for (int k = 0; k < 4; k++) {
+                // the first replaces what was there: a clear would run before everything drawn in this frame
+                const GPU_BLENDFACTOR keep = k ? GPU_ONE : GPU_ZERO;
+                C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, keep, GPU_ONE, keep);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, g_locShadow, 1.f / 400.f, 0, 0, k & 1 ? o : -o);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, g_locShadow + 1, 0, 1.f / 240.f, 0, k & 2 ? o : -o);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, g_locShadow + 2, 0, 0, 0, 1);
+                C3D_DrawArrays(GPU_TRIANGLE_STRIP, 0, 4);
+            }
+        }
+        g_stats.gpu[GF_SHADOW_PIX] += 8. * kShadowSize * kShadowSize;
+    }
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+    C3D_TexEnvInit(C3D_GetTexEnv(0));
+}
+
+// What takes the lamps' shadows: what lies under them and throws none itself.
+void receiveShadows(std::vector<Draw>& draws) {
+    if (!g_shadowActive) return;
+    for (Draw& d : draws) {
+        if (d.noShadow) continue;
+        if (std::binary_search(g_casterNodes.begin(), g_casterNodes.end(), d.node)) { d.noShadow = true; continue; }
+        const Scene* sc = g_tableScene;   // whatever reaches past the lamps would take the picture upside down
+        if (!sc || d.node->mesh < 0 || d.node < &sc->node(0) || d.node >= &sc->node(0) + sc->nodeCount()) { d.noShadow = true; continue; }
+        const Mesh& m = sc->meshes()[d.node->mesh];
+        const Vec3 e = (m.aabbMax - m.aabbMin) * 0.5f;
+        const float high = d.world.xform((m.aabbMin + m.aabbMax) * 0.5f).y + std::fabs(d.world.m[1][0]) * e.x + std::fabs(d.world.m[1][1]) * e.y +
+                           std::fabs(d.world.m[1][2]) * e.z;
+        if (high > g_shadowLampY - .5f) d.noShadow = true;
+    }
 }
 
 // The muzzle flash's contrast spike (Godot's adjustment_contrast, mix(0.5, colour, c)) on top of the graded frame:
@@ -1238,6 +1382,7 @@ void contrastPass(float k) {
     // frame x k: frame + frame x (f - 1) per pass, f <= 2
     int n = k > 2.f ? 2 : 1;
     float f = n == 2 ? std::sqrt(k) : k;
+    e = C3D_GetTexEnv(0);   // again: citro3d sends only what was fetched since the last draw
     C3D_TexEnvColor(e, grey(f - 1.f));
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_DST_COLOR, GPU_ONE, GPU_ZERO, GPU_ONE);
     for (int i = 0; i < n; i++) {
@@ -1374,11 +1519,17 @@ bool init() {
     g_sLocProj = shaderInstanceGetUniformLocation(g_shadowProg.vertexShader, "projection");
     g_sLocMV = shaderInstanceGetUniformLocation(g_shadowProg.vertexShader, "modelView");
     g_sLocDepth = shaderInstanceGetUniformLocation(g_shadowProg.vertexShader, "depthParams");
-    if (C3D_TexInitShadow(&g_shadowTex, kShadowSize, kShadowSize)) {
-        g_shadowTarget = C3D_RenderTargetCreateFromTex(&g_shadowTex, GPU_TEXFACE_2D, 0, kNoDepth);
-        C3D_TexSetFilter(&g_shadowTex, GPU_LINEAR, GPU_LINEAR);
-        C3D_TexSetWrap(&g_shadowTex, GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
-        g_shadowTex.border = 0xFFFFFFFF;
+    for (int i = 0; i < 2; i++) {
+        C3D_TexInitParams p{};
+        p.width = p.height = kShadowSize;
+        p.format = GPU_RGBA8;
+        p.type = GPU_TEX_PROJECTION;
+        p.onVram = true;
+        if (!C3D_TexInitWithParams(&g_shadowTex[i], nullptr, p)) break;   // without the second: not blurred
+        g_shadowTarget[i] = C3D_RenderTargetCreateFromTex(&g_shadowTex[i], GPU_TEXFACE_2D, 0, kNoDepth);
+        C3D_TexSetFilter(&g_shadowTex[i], GPU_LINEAR, GPU_LINEAR);
+        C3D_TexSetWrap(&g_shadowTex[i], GPU_CLAMP_TO_BORDER, GPU_CLAMP_TO_BORDER);
+        g_shadowTex[i].border = 0xFFFFFFFF;
     }
 
     AttrInfo_Init(&g_attr);
@@ -1637,6 +1788,7 @@ static void shellLight(Draw& d, Scene& sc, const Node& n, const Mat34& world, co
     }
 }
 
+constexpr float kSpeck = 8.f / (400.f * 240.f);   // an Old 3DS leaves out what covers less of the picture
 static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* const* tgts, int eyes, float aspect, float sl,
                         bool stats) {
     u64 t0 = svcGetSystemTick();
@@ -1656,6 +1808,7 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
     // stereo draws everything twice: each draw takes only its strongest few lights (the fragment lighting is the
     // largest share of the GPU's time, and it grows with the lights a draw has on)
     g_lightCap = eyes == 2 ? std::clamp(g_settings.stereoLights, 1, kLightSlots) : kLightSlots;
+    keyLights();
 
     auto& skinMap = g_skin[&scene];
     for (int i : cache.meshNodes) {
@@ -1677,6 +1830,10 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
             continue;
         }
         if (skinned) {
+            Vec3 lo, hi;
+            skinBounds(scene, n, lo, hi);
+            float unused;
+            if (!visibleAABB(vm, lo, hi, tanY, tanX, cam.znear, cam.zfar, unused)) { g_stats.culled++; continue; }
             Vec3 c = vm.xform(world.origin());
             depth = -c.z;
             skinNode(scene, n, skinMap[i]);
@@ -1693,6 +1850,7 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
             Draw d{&n, &surf, m, verts, world, depth, lm, under};
             if (n.shellLit && !skinned) shellLight(d, scene, n, world, mesh, lm);
             d.area = screenFraction(vm, mesh.aabbMin, mesh.aabbMax, tanX / 1.1f, tanY / 1.1f, cam.znear);
+            if (g_settings.lean && !skinned && d.area < kSpeck) { g_stats.culled++; continue; }
             bool alpha = (m && (m->flags & (MF_ALPHA | MF_ADD | MF_ALPHA_HASH))) || n.transparency > 0.001f || (m && m->albedo.w < 0.999f && (m->flags & MF_ALPHA));
             (alpha ? g_alpha : g_opaque).push_back(d);
         }
@@ -1720,6 +1878,7 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
                     d.noShadow = !p.receiveShadow;
                     if (!p.receiveShadow || n.shellLit) shellLight(d, *p.scene, n, world, mesh, lm);
                     d.area = screenFraction(vm, mesh.aabbMin, mesh.aabbMax, tanX / 1.1f, tanY / 1.1f, cam.znear);
+                    if (g_settings.lean && d.area < kSpeck) { g_stats.culled++; continue; }
                     bool alpha = (m && (m->flags & (MF_ALPHA | MF_ADD | MF_ALPHA_HASH))) || n.transparency > 0.001f;
                     (alpha ? g_alpha : g_opaque).push_back(d);
                 }
@@ -1762,20 +1921,26 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
         }
     }
     u64 t1 = svcGetSystemTick();
-    std::sort(g_opaque.begin(), g_opaque.end(), [](const Draw& a, const Draw& b) {
-        if (a.mat != b.mat) return a.mat < b.mat;
-        return a.depth < b.depth;
+    g_opaqueOrder.clear();
+    for (Draw& d : g_opaque) g_opaqueOrder.push_back(&d);
+    g_alphaOrder.clear();
+    for (Draw& d : g_alpha) g_alphaOrder.push_back(&d);
+    std::sort(g_opaqueOrder.begin(), g_opaqueOrder.end(), [](const Draw* a, const Draw* b) {
+        if (a->mat != b->mat) return a->mat < b->mat;
+        return a->depth < b->depth;
     });
-    std::sort(g_alpha.begin(), g_alpha.end(), [](const Draw& a, const Draw& b) {
-        int pa = a.mat ? a.mat->priority : 0, pb = b.mat ? b.mat->priority : 0;
+    std::sort(g_alphaOrder.begin(), g_alphaOrder.end(), [](const Draw* a, const Draw* b) {
+        int pa = a->mat ? a->mat->priority : 0, pb = b->mat ? b->mat->priority : 0;
         if (pa != pb) return pa < pb;
-        return a.depth > b.depth;
+        return a->depth > b->depth;
     });
 
     renderShadowMap(scene, cache);
     // One map stands in for several lights' shadows: shadowing only the strongest few keeps the shadow
     // partial (in the original each light's shadow falls elsewhere and blocks only part of the light).
     assignShadows();
+    receiveShadows(g_opaque);
+    receiveShadows(g_alpha);
     u64 t2 = svcGetSystemTick();
     // the environment's fog: exponential in depth toward its colour, which is also what the empty sky shows
     // (fog_sky_affect). Godot grades and tonemaps the fogged frame; the fog here comes after the combiner's
@@ -1858,15 +2023,14 @@ static void drawSceneTo(Scene& scene, const CameraView& cam, C3D_RenderTarget* c
         g_envKey = EnvKey{};
         g_stage01 = -1;
         C3D_ColorLogicOp(GPU_LOGICOP_COPY);
-        C3D_TexBind(0, &g_shadowTex);
-        C3D_TexShadowParams(true, g_settings.shadowBias);
+        C3D_TexBind(0, &g_shadowTex[0]);
         for (int sl = 0; sl < kLightSlots; sl++) { C3D_LightEnable(&g_lights[sl], false); g_slotCand[sl] = -1; }
         g_gradeB = scene.envBrightness;
         g_gradeC = scene.envContrast;
         g_gradeOn = g_settings.grading && scene.envAdjust && !g_settings.debugLight;
         setupGradingStages(g_gradeB, g_gradeC, 1.f, g_gradeOn);
-        drawList(scene, g_opaque, view, false);
-        drawList(scene, g_alpha, view, true);
+        drawList(scene, g_opaqueOrder, view, false);
+        drawList(scene, g_alphaOrder, view, true);
         if (g_postContrast > 1.01f) contrastPass(g_postContrast);
         if (g_settings.posterize) posterize();
         for (int i = 0; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
@@ -2424,8 +2588,12 @@ bool renderIcon(Scene& scene, const Mat34& world, const CameraView& cam, C3D_Tex
     g_stage01 = -1;
     C3D_LightEnvBind(nullptr);
     setupGradingStages(1, 1, 1, false);
-    drawList(scene, g_opaque, view, false);
-    drawList(scene, g_alpha, view, true);
+    g_opaqueOrder.clear();
+    for (Draw& d : g_opaque) g_opaqueOrder.push_back(&d);
+    g_alphaOrder.clear();
+    for (Draw& d : g_alpha) g_alphaOrder.push_back(&d);
+    drawList(scene, g_opaqueOrder, view, false);
+    drawList(scene, g_alphaOrder, view, true);
     for (int i = 0; i < 6; i++) C3D_TexEnvInit(C3D_GetTexEnv(i));
     g_envKey = EnvKey{};
     g_stage01 = -1;

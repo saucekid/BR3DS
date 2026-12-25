@@ -40,7 +40,8 @@ enum MatFlags : uint32_t {
     MF_ALPHA_HASH = 1 << 12, MF_SHADER = 1 << 13,
     MF_GLOSSY = 1 << 14,  // untextured, roughness < 0.1: the original's reflections lift it (the shells' plastic)
     MF_SPECULAR = 1 << 15, // set at runtime: lit with a specular highlight (Godot's GGX, as a Phong lobe)
-    MF_BAKED = 1 << 16    // the light lies in the normals (tools/table_outside.py), over emissionEnergy (1, 4 or 16); 0: a finished picture
+    MF_BAKED = 1 << 16,   // the light lies in the normals (tools/table_outside.py), over emissionEnergy (1, 4 or 16); 0: a finished picture
+    MF_PHOSPHOR = 1 << 17  // set at runtime: writing or a drawing on a green display; only its texture's alpha counts
 };
 
 struct Section { uint32_t count, offset; };

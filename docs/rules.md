@@ -49,7 +49,7 @@ The behaviour was read from the original game's scripts and reimplemented in ori
 |---|---|
 | Handsaw | Next shot does 2 damage. Not usable while already sawn. |
 | Magnifying glass | User sees the chamber shell. |
-| Beer | Racks the chamber shell out and shows it. Racking out the last shell ends the load. |
+| Beer | Racks the chamber shell out and shows it. Racking out the last shell ends the load; a sawn barrel stays sawn into the next one. |
 | Cigarettes | +1 health, up to max. |
 | Handcuffs | The opponent loses their next turn and breaks free on the one after. Not usable while the opponent is cuffed. |
 | Expired medicine | 50%: +2 health (up to max). 50%: −1 health. The player can die from it; the dealer won't use it at 1 health. |
@@ -82,6 +82,7 @@ On its turn the dealer repeats one decision (`dealerStep()`) until it shoots. Ea
 - Outside double or nothing, after drinking beer the dealer keeps what it knew about the shell it racked out, and acts on it for the next shell.
 - When the dealer steals with adrenaline, the player's item pool only gets the stolen item back if it was the handsaw.
 - The dealer's pool loses the stolen item's count, not adrenaline's.
+- When the player steals with adrenaline, the item leaves both sides' pools, so the player can end up holding one more of it than the limit.
 
 **Handcuffs:**
 - Being cuffed costs the next turn; the turn after, the cuffed side breaks free and plays.

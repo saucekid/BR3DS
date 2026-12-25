@@ -305,6 +305,65 @@ TEST(lobby_list) {
     CHECK(g.l.place == Lobby::Place::Guest && !g.looks && h.l.count() == 2);
 }
 
+TEST(lobby_list_moves) {
+    Lobby l;
+    l.way = Lobby::Way::Online;
+    l.page = Lobby::Page::Nearby;
+    auto row = [](const char* k) { return std::string("#_001  BEN\t1 / 4\t") + k; };
+    CHECK(Lobby::tableKey(row("KEY")) == "KEY" && Lobby::tableKey("PLAIN") == "PLAIN");
+    l.list({row("A"), row("B"), row("C")});
+    l.cursor = Lobby::Table0 + 1;
+    l.list({row("N"), row("A"), row("B"), row("C")});   // a new one above: still on B
+    CHECK(l.cursor == Lobby::Table0 + 2);
+    std::vector<std::string> many(7, row("X"));
+    many[6] = row("B");
+    l.list(many);                                       // on to the next page
+    CHECK(l.first == 6 && l.cursor == Lobby::Table0);
+    l.list({row("A"), row("C")});                       // B is gone
+    l.settle();
+    CHECK(l.first == 0 && l.cursor == Lobby::Back);
+}
+
+TEST(lobby_cursor_safe) {
+    // adding bots with one button ends on START GAME or beside it, never on LEAVE TABLE
+    Lobby l;
+    l.way = Lobby::Way::Online;
+    l.place = Lobby::Place::Hosting;
+    l.player[0].here = l.player[1].here = l.player[2].here = true;
+    l.cursor = Lobby::Add;
+    l.player[3].here = true;
+    l.settle();
+    CHECK(l.cursor == Lobby::Customize);
+    l.canStart = true; l.cursor = Lobby::Start; l.canStart = false;
+    l.player[3].here = false;
+    l.settle();
+    CHECK(l.cursor == Lobby::Customize);
+    l.canStart = true; l.cursor = Lobby::Kick0;
+    l.player[1].here = false;
+    l.settle();
+    CHECK(l.cursor == Lobby::Add);
+    // whoever sits past a lowered limit is still listed
+    l.limit = 2;
+    CHECK(l.seated() == (std::vector<int>{0, 2}));
+}
+
+TEST(lobby_timers) {
+    Lobby l;
+    l.way = Lobby::Way::Online;
+    l.press(Lobby::Host);
+    l.place = Lobby::Place::Hosting;
+    CHECK(l.timers && l.changes().empty());             // the default there: nothing was customized
+    l.press(Lobby::Customize); l.press(Lobby::Timers); l.press(Lobby::Save);
+    CHECK(!l.timers && l.changes().back() == "NO TURN TIMERS");
+    l.press(Lobby::Host);
+    CHECK(!l.timers);                                   // kept, as the other settings are
+    l.press(Lobby::Customize); l.press(Lobby::Revert); l.press(Lobby::Save);
+    CHECK(l.timers && l.changes().empty());
+    l.way = Lobby::Way::Wireless;
+    l.press(Lobby::Host);
+    CHECK(!l.timers && l.changes().empty());
+}
+
 TEST(lobby_limit) {
     Desks w;
     Desk &h = w.add("HOST"), &g = w.add("ANNA"), &g2 = w.add("BEN");

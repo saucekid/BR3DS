@@ -33,6 +33,7 @@ public:
     void close();
     State state() const { return state_; }
     uint32_t heardAt() const { return heardAt_; }
+    const char* failed() const { return failed_; }   // the step the last connect() got stuck at; "" if none did
 
 private:
     void flush();
@@ -43,6 +44,7 @@ private:
     uint32_t mask_ = 0x9E3779B9u;
     int fd_ = -1;
     State state_ = State::Closed;
+    const char* failed_ = "";
     Bytes in_, out_;
     size_t taken_ = 0;                           // of in_, handed out already
     uint32_t since_ = 0, heardAt_ = 0;

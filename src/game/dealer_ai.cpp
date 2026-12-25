@@ -211,10 +211,7 @@ DealerAction Rules::dealerStep() {
             break;
         default: break;
         }
-        if (shells_.empty()) {
-            if (sawed_) { sawed_ = false; emit(Ev::BarrelRegrown); }
-            phase_ = Phase::RoundOver;
-        }
+        if (shells_.empty()) phase_ = Phase::RoundOver;
         return act;
     }
 

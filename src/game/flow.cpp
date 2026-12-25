@@ -290,7 +290,8 @@ bool Flow::init(Scene& table, const char* romfsDir) {
                     int mi = table.surfaces()[mm.firstSurface + k].material;
                     if (k < (int)nd.surfOverride.size() && nd.surfOverride[k] >= 0) mi = nd.surfOverride[k];
                     if (nd.matOverride >= 0) mi = nd.matOverride;
-                    if (mi >= 0 && table.materials()[mi].albedoTex >= 0) table.materials()[mi].flags |= fmt::MF_UNSHADED;
+                    if (mi >= 0 && table.materials()[mi].albedoTex >= 0)
+                        table.materials()[mi].flags |= fmt::MF_UNSHADED | (table.materials()[mi].flags & fmt::MF_EMISSION ? 0u : (uint32_t)fmt::MF_PHOSPHOR);
                 }
             }
         }
@@ -785,6 +786,7 @@ void Flow::roundIndicator() {
 // Item time (ItemManager.BeginItemGrabbing): last batch's items are cleared off, the first time the
 // dealer says there are more interesting things, the briefcase rises and the item compartments open.
 void Flow::itemIntro() {
+    if (rules_.endless()) readSwapIntro_ = readDistIntro_ = readDistIntro2_ = gridHintShown_ = true;   // EndlessMode.SetupEndless
     const bool first = !readSwapIntro_;   // decided now: the flags below change while these steps queue
     seq_.call([this, first] { camGo(first ? "enemy" : "home"); });
     if (clearItems_) {
@@ -821,6 +823,12 @@ void Flow::itemIntro() {
         seq_.wait(2.5f);
         seq_.call([this] { hush(); });
         readDistIntro_ = true;
+    }
+    if (!readDistIntro2_ && rules_.batch() == 2 && rules_.round() == 0) {   // hasIntro2: more of them in the last batch
+        seq_.call([this] { say(text_.with("ITEMS EACH", std::to_string(rules_.roundDef().itemsToGrab))); });
+        seq_.wait(2.5f);
+        seq_.call([this] { hush(); });
+        readDistIntro2_ = true;
     }
     seq_.call([this] { grabNextItem(); });
 }
@@ -1078,7 +1086,7 @@ void Flow::queueRevive() {
         sfx("tabletop parent/main tabletop/health counter/speaker_health counter noise");
     });
     seq_.wait(0.7f);
-    if (rules_.health(Side::Player) == 1 && !carefulSaid_) {
+    if (rules_.health(Side::Player) == 1 && !rules_.wireCut(Side::Player) && !carefulSaid_) {   // (cut: it isn't 1 for having been hit)
         carefulSaid_ = true;
         seq_.call([this] { say(text_("CAREFUL")); });
         seq_.wait(3.f);
@@ -1247,13 +1255,10 @@ void Flow::take() {
         // the ending's stats (PlayerData): live shots you fire, every shell racked out (shots and beer, either
         // side), cigarettes you smoke, 330 ml a beer you drink
         // ShotgunShooting.CheckIfFinalShot (live shots, last batch, not double or nothing): the music stops once
-        // when the shooter's own health, less this shot's damage, is 2 or under
+        // when the one shot is left with 2 or under (`whoshot` is who was hit)
         if (e.type == Ev::Shot && e.shell == Shell::Live && !finalShotFired_ && rules_.batch() == 2 && !rules_.endless()) {
-            Side shooter = e.side;
-            bool hitSelf = e.a == 0;
-            int pre = rules_.health(shooter) + (hitSelf ? e.b : 0);   // the health before this shot landed
-            int dmg = std::max(1, e.b);
-            if (pre - dmg <= 2) { endTrack(); finalShotFired_ = true; }
+            const Side hit = e.a == (int)Target::Self ? e.side : e.side == Side::Player ? Side::Dealer : Side::Player;
+            if (rules_.health(hit) <= 2) { endTrack(); finalShotFired_ = true; }   // (the shot is taken off already)
         }
         if (e.type == Ev::Shot) {
             stats_.ejected++;
@@ -1524,7 +1529,8 @@ void Flow::newRun() {
     signed_ = false;
     name_.clear();
     skipIntro_ = false;
-    readSwapIntro_ = readDistIntro_ = false;
+    readSwapIntro_ = readDistIntro_ = readDistIntro2_ = false;
+    insertsSaid_ = 0;
     gridHintShown_ = false;
     trueDeathSetup_ = false;
     for (char& c : letters_) c = 0;
@@ -2042,7 +2048,7 @@ void Flow::grabNextItem() {
         return;
     }
     if (devSpook_) { devSpook_ = false; spookFired_ = true; grabSpook(); return; }
-    if (rules_.batch() == 1 && rules_.round() == 1) {
+    if (rules_.batch() == 1 && rules_.round() == 1 && !rules_.endless()) {   // (SetupEndless: seenGod)
         if (spookCount_ == 1 && !spookFired_) {
             spookFired_ = true;
             FILE* f = std::fopen("sdmc:/br3ds/god.dat", "rb");
@@ -2058,9 +2064,9 @@ void Flow::grabNextItem() {
     if (it == Item::None) {
         if (noSpace) {
             seq_.call([this] { say(text_("NO SPACE")); });
-            seq_.wait(2.f);
+            seq_.wait(1.8f);
             seq_.call([this] { say(text_("UNFORTUNATE")); });
-            seq_.wait(2.f);
+            seq_.wait(2.2f);
             seq_.call([this] { hush(); });
         }
         seq_.call([this] { dealerItemsAppear(); });
@@ -2181,16 +2187,13 @@ void Flow::showShells() {
         play(pCompartment_, "hide shells");
         latchSound();
     });
-    seq_.wait(1.f);
-    seq_.call([this] {
-        setShellProps(0, nullptr);
-        loadShotgun();
-    });
+    seq_.wait(shellsFast() ? 0.2f : 0.5f);
+    seq_.call([this] { loadShotgun(); });
 }
 
 void Flow::loadShotgun() {
     int count = (int)rules_.shells().size();
-    bool fast = rules_.batch() != 0;
+    const bool fast = shellsFast();
     seq_.call([this] { camGo("enemy"); });
     seq_.wait(fast ? 0.f : 0.8f);
     seq_.call([this] { play(pDealerHands_, "dealer grab shotgun"); });
@@ -2203,6 +2206,13 @@ void Flow::loadShotgun() {
     seq_.wait(0.2f);
     seq_.call([this] { play(pShotgun_, "grab shotgun_pointing enemy"); });
     seq_.wait(0.45f);
+    seq_.call([this] { setShellProps(0, nullptr); });   // out of sight since the compartment closed
+    if (insertsSaid_ < 2 && !rules_.endless()) {   // ShellLoader: numberOfDialogueRead starts at 1 and stops it at 3
+        seq_.call([this, second = insertsSaid_ == 1] { say(text_(second ? "SHELL INSERT2" : "SHELL INSERT1")); });
+        seq_.wait(3.f);
+        seq_.call([this] { hush(); });
+        insertsSaid_++;
+    }
     for (int i = 0; i < count; i++) {
         seq_.call([this] {
             sfx("speaker parent/load shell");   // ShellLoader: one per shell, with the hand
@@ -3135,6 +3145,20 @@ void Flow::update(float dt, const Input& inRaw) {
         }
     }
 #endif
+#if BR3DS_DEV
+    if (at::active()) {   // dev: what is staged, in a test's log
+        static float clock = 0.f;
+        static std::string last;
+        clock += dt * speed;
+        char b[160];
+        std::snprintf(b, sizeof b, "cam=%s black=%d music=%d sawn=%d hp=%d/%d items=%d/%d say=", cam_.target().c_str(), (int)blackout_,
+                      musicVol_ > 0.f ? 1 : 0, (int)(segmentTarget_ < 1.f), shownHp_[0], shownHp_[1], rules_.inventory(Side::Player).count(),
+                      rules_.inventory(Side::Dealer).count());
+        std::string now = b + dialogue_;
+        std::replace(now.begin(), now.end(), '\n', ' ');
+        if (now != last) { at::log("[%.2f] %s", clock, now.c_str()); last = now; }
+    }
+#endif
     if (slowT_ >= 0.f) {
         slowT_ += dt * speed * timeScale_;   // Godot's process delta is itself scaled by time_scale
         float c = godotEase(clampf(slowT_ / 7.f, 0.f, 1.f), 0.4f);
@@ -3162,7 +3186,7 @@ void Flow::update(float dt, const Input& inRaw) {
     }
     if (musicResumeT_ >= 0.f && (musicResumeT_ -= dt) < 0.f) { musicResumeT_ = -1.f; loadTrackFadeIn(); }
     // double or nothing: the run's clock (RoundManager.initial_time, while the batches are played) and the count
-    if (rules_.endless() && !donDoubling_ && !ending_) runTime_ += dt;
+    if (rules_.endless() && signed_ && !donDoubling_ && !ending_) runTime_ += dt;   // from the signature on
     if (donLerpT_ >= 0.f) {
         donLerpT_ += dt;
         float c = std::min(1.f, donLerpT_ / 3.08f);
@@ -3292,8 +3316,10 @@ void Flow::update(float dt, const Input& inRaw) {
         break;
     }
     case Prompt::Crt:
-        // CRT._unhandled_input: left / right page (the port has no window key), cancel leaves; or a key tapped
+        // CRT._unhandled_input: accept is WINDOW, cancel leaves, left / right their keys; or one of them touched
         if (in.a && in.pick >= 0 && in.pick <= 3) crtPress(in.pick);
+        else if (in.a && in.pick <= 7 && in.pick >= 4) { if (in.pick - 4 != crtWindow_) crtPress(2, in.pick - 4); }
+        else if (in.a) crtPress(2);
         else if (in.left) crtPress(0);
         else if (in.right) crtPress(1);
         else if (in.b) crtPress(3);
@@ -3805,8 +3831,7 @@ void Flow::takeCrt() {
     seq_.call([this] {
         crtOn_ = true;
         // the stats window, the numbers from the lifetime file (LeaderboardManager.UpdateStats)
-        crtWindow_ = 3;
-        crtCycleWindow();
+        crtShowWindow(3);
         int v[7];
         readLifetimeStats(v);
         for (int i = 0; i < 7; i++) {
@@ -3859,24 +3884,22 @@ void Flow::takeCrt() {
     seq_.call([this] { crtViewing_ = true; prompt_ = Prompt::Crt; });
 }
 
-// CRT.Interaction: the key clicks (pitch 0.8 .. 1) and dips (CrtButton.Press); WINDOW cycles, EXIT leaves; the
-// arrows only page the online leaderboards
-void Flow::crtPress(int k) {
+// CRT.Interaction: the key clicks (pitch 0.8 .. 1) and dips (CrtButton.Press); WINDOW cycles, EXIT leaves. The
+// original's arrows page the online leaderboards, which are not here: they step through the windows instead.
+// window: the one to go to (touched), or -1
+void Flow::crtPress(int k, int window) {
     if (!crtViewing_ || crtKeyT_[k] >= 0.f) return;   // CrtButton: its interaction is off while it moves
     sfx("speaker parent/crt_button press", 0.8f + (rand() % 201) / 1000.f);
     crtKeyT_[k] = 0.f;
     crtFlash_[k] = 1.f;
-    if (k == 2) {
-        crtWindow_ = (crtWindow_ + 1) % 4;
-        crtCycleWindow();
-    } else if (k == 3) {
-        crtExit();
-    }
+    if (k == 3) crtExit();
+    else crtShowWindow(window >= 0 ? window : (crtWindow_ + (k == 0 ? 3 : 1)) % 4);
 }
 
 // CRT.CycleWindow: the icon of the window lit; window 3 is the player stats, 0..2 the Steam leaderboards (top,
 // global overview, friends), which show NO CONNECTION here as the original does offline
-void Flow::crtCycleWindow() {
+void Flow::crtShowWindow(int w) {
+    crtWindow_ = w;
     for (const Layout::CrtIcon& ic : layout_.crtIcons) {
         int n = table_->find(ic.mesh);
         if (n < 0 || table_->node(n).matOverride < 0) continue;
@@ -3899,6 +3922,8 @@ void Flow::crtExit() {
     if (nCrtNoCon_ >= 0) table_->setVisible(nCrtNoCon_, false);
     for (int n : crtBoot_) if (n >= 0) table_->setVisible(n, false);
     for (int n : crtLogo_) if (n >= 0) table_->setVisible(n, false);
+    for (int n : crtStats_) if (n >= 0) table_->setVisible(n, false);
+    play(pCrtIconFade_, "RESET");
     for (int i = 0; i < 6; i++) {   // PartitionBranch.ResetPartition
         crtPartLoop_[i] = false;
         crtSetPart(i, "  '   '   '   '   '   '   '  ");

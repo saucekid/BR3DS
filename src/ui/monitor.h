@@ -17,6 +17,9 @@
 
 namespace br::ui {
 
+// An item's name and description along the bottom edge, over a soft dark band (multiplayer too).
+void descStrip(C2D_Font font, C2D_TextBuf buf, const std::string& name, std::string desc);
+
 class Monitor {
 public:
     // the grid slot being read with the stylus (kGridSlots: the shotgun), or -1: the top screen shows its name
@@ -99,17 +102,15 @@ private:
     float donFade_ = 0.f;
     uint32_t donSig_ = 0;
     void frameDouble(const game::Flow& flow);
-    // the bathroom CRT: its four keys face on, rendered like the double nothing machine
-    View crt_;
-    Rect crtBox_[4] = {};
-    bool crtOk_ = false, crtShown_ = false;
+    // the bathroom CRT's buttons: 0 left, 1 right, 3 exit, 4..7 its windows
     int crtPress_ = -1;
     float crtFade_ = 0.f;
-    uint32_t crtSig_ = 0;
-    void frameCrt(const game::Flow& flow);
-    float crtBand_ = 104.f;   // the key strip's render above, the buttons below
-    Rect crtButton(int k) const { float y = crtBand_ + 18.f; int s = k < 2 ? k : 2;   // three buttons: <, >, EXIT
-        return {14.f + s * 100.f, y, 92.f, std::min(96.f, 228.f - y)}; }
+    static Rect crtButton(int b) {
+        if (b >= 4) return {8.f + 154.f * (b & 1), 8.f + 60.f * ((b - 4) >> 1), 150.f, 56.f};
+        return {8.f + 103.f * (b < 2 ? b : 2), 148.f, 98.f, 84.f};
+    }
+    int crtUnder(int x, int y) const;
+    void drawCrt(const game::Flow& flow);
     bool machineOk_ = false, machineShown_ = false, titleBg_ = false, machineReady_ = false;
     uint32_t machineSig_ = 0;   // what the machine texture shows (0: not the machine); re-rendered only on change
     uint32_t machineSignature(const game::Flow& flow) const;
@@ -141,7 +142,6 @@ private:
     void drawTooltipText(const char* name, const char* desc, const Rect& near);
     // SPLIT TABLE: the name and description as the original's item description lays them out (white, centred, a
     // shadow down-left, the name larger), along the bottom of this screen
-    void drawDescStrip(const std::string& name, std::string desc);
     void drawFrame(const Rect& r, u32 color, float t);
 
     C2D_Font dot_ = nullptr, receipt_ = nullptr, steel_ = nullptr;

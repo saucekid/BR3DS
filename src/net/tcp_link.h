@@ -113,7 +113,9 @@ public:
     void update(uint32_t now);
     const std::vector<Row>& rows() const { return rows_; }
     bool answered() const { return answered_; }
+    bool up() const { return answered_ && tcp_.state() == Tcp::State::Open; }
     const std::string& trouble() const { return trouble_; }      // it gave up: why
+    const char* failed() const { return tcp_.failed(); }         // and at which step
 private:
     static constexpr uint32_t kAgainMs = 4000;
     std::string host_, trouble_;

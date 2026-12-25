@@ -86,6 +86,7 @@ public:
     const std::string& name(int seat) const { return names_[seat]; }
     Vec3 slotWorld(int seat, int slot) const;
     Mat34 seatWorld(int s) const { return seat_[s].world; }
+    uint32_t lamps() const;                           // changes with what the health counters show
     std::string itemName(Item it) const, itemText(Item it) const;
     const Text& text() const { return text_; }
 
@@ -94,6 +95,7 @@ public:
     const TableData& data() const { return data_; }
 #if BR3DS_DEV
     void devPose(int id, float t);
+    void devBlood(Dir d, float t);
     int devView(const std::string& socket);
 #endif
 
@@ -150,7 +152,8 @@ private:
         bool shown = false, carried = false;   // carried: on the remover's magnet, held to it by `grip`
         Mat34 grip = Mat34::identity();
     };
-    struct Particle { Vec3 p, v, g; float size, age, life, roll, spin; int kind; };
+    struct Particle { Vec3 p, v, g; float size, age, life, roll, spin; int kind; float drag, alpha; };   // kind 0: smoke; 1, 2: blood
+    static constexpr size_t kMostParts = 96;
     struct Cam {
         std::string socket;            // where it stands, or is going
         TableData::Socket from, to;
@@ -211,7 +214,8 @@ private:
     void dropHands(int s);
     void smoke(int s, Dir d);
     void blood(int target, Dir from);
-    void burst(int s, const char* path, const Mat34& at, int kind, int kinds);
+    void addBlood(const Vec3& at, const Vec3& v, float size, float life, float drag, float alpha, float fall, int kind);
+    void burst(int s, const char* path, const Mat34& at);
     void showGun(int s, bool inHand);
     int foley(bool first, const char* what) const;
     // the seats

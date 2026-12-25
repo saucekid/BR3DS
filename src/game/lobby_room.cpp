@@ -56,14 +56,13 @@ void LobbyRoom::take(const Lobby::Request& r, uint32_t now) {
             if (!looking_) { page_.page = Lobby::Page::Home; page_.note = why; }
             break;
         }
-        if (page_.way == Way::Online && page_.server.empty()) {
+        if (page_.server.empty()) {
             take({Ask::Server}, now);
             if (page_.server.empty()) break;
         }
-        const bool online = page_.way == Way::Online;
-        text = online ? lastCode : lastAddress;
-        if (!doors_.type(online ? Typed::Code : Typed::Address, text) || text.empty()) break;
-        (online ? lastCode : lastAddress) = text;
+        text = lastCode;
+        if (!doors_.type(Typed::Code, text) || text.empty()) break;
+        lastCode = text;
         doors_.changed();
         LinkPtr link = doors_.join(page_.way, text, page_.server, why);
         if (!link) { page_.note = why; break; }
@@ -79,8 +78,16 @@ void LobbyRoom::take(const Lobby::Request& r, uint32_t now) {
         break;
     case Ask::Table: {
         if (s || !looking_) break;
-        LinkPtr link = doors_.joinNearby(r.n, why);
-        if (!link) { page_.note = why; break; }
+        // the list may have changed since the press: the table meant is the one that was on the screen
+        const std::vector<std::string>& rows = doors_.nearby();
+        const std::string key = r.n < (int)page_.tables.size() ? Lobby::tableKey(page_.tables[r.n]) : "";
+        int row = r.n;
+        if (row >= (int)rows.size() || Lobby::tableKey(rows[row]) != key) {
+            row = -1;
+            for (int i = 0; i < (int)rows.size() && row < 0; i++) if (Lobby::tableKey(rows[i]) == key) row = i;
+        }
+        LinkPtr link = row < 0 ? nullptr : doors_.joinNearby(row, why);
+        if (!link) { page_.note = why.empty() ? "THAT TABLE IS GONE" : why; break; }
         begin(TableSession::join(random_, name_, std::move(link)));
         break;
     }
@@ -148,16 +155,14 @@ void LobbyRoom::refresh() {
     for (auto& q : p.player) q = {};
     p.canStart = p.starting = false;
     p.address.clear();
-    p.tables.clear();
     p.me = 0;
-    if (looking_) p.tables = doors_.nearby();
+    p.list(looking_ ? doors_.nearby() : std::vector<std::string>());
     p.searching = looking_ && doors_.looked && !doors_.looked().answered;
     if (!s) {
         p.place = Place::Nowhere;
         switch (p.way) {
         case Way::Wireless: p.status = p.page == Lobby::Page::Nearby ? "LOOKING FOR TABLES NEARBY ..." : "WITH OTHER CONSOLES IN THE SAME ROOM"; break;
         case Way::Online: p.status = p.searching ? "SEARCHING FOR LOBBIES ..." : "OVER THE INTERNET. NOT ENCRYPTED."; break;
-        case Way::Direct: p.status = "STRAIGHT TO THE HOST. NOT ENCRYPTED."; break;
         default: p.status = "THIS CONSOLE ONLY: THE OTHER PLAYERS ARE BOTS"; break;
         }
     } else {
@@ -185,7 +190,7 @@ void LobbyRoom::refresh() {
             p.address = s->link()->address();
             if (s->link()->state() == net::Link::State::Down) p.status = "THE CONNECTION BROKE. COMING BACK ...";
             else if (p.count() > 1 && !p.canStart && open) p.status = "WAITING FOR EVERYBODY TO BE READY";
-            else p.status = p.way == Way::Wireless ? "CONSOLES NEARBY CAN JOIN NOW" : p.way == Way::Online ? (p.friendsOnly ? "THE OTHERS JOIN WITH THIS CODE" : "THE LOBBY IS PUBLIC: ANYBODY CAN JOIN") : "THE OTHERS JOIN WITH THIS ADDRESS";
+            else p.status = p.way == Way::Wireless ? "CONSOLES NEARBY CAN JOIN NOW" : p.friendsOnly ? "THE OTHERS JOIN WITH THIS CODE" : "THE LOBBY IS PUBLIC: ANYBODY CAN JOIN";
         } else p.status = "THIS CONSOLE ONLY: THE OTHER PLAYERS ARE BOTS";
     }
     if (p.count() != before) p.stir = true;

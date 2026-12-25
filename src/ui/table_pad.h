@@ -25,8 +25,6 @@ public:
     int menuInput(game::PlayerMenu& menu, u32 down);   // the button chosen, or -1; while the menu is open instead of input()
     void menuTop(const game::PlayerMenu& menu, float sx, float sy);   // its half of the top screen (gfx::setTopDraw)
     void draw(const game::TableFlow& flow, const game::PlayerMenu& menu, int secondsLeft, float dt, const char* devLine);
-    // The item text of the original's screen (name and description), for the top screen.
-    void itemTexts(const game::TableFlow& flow, std::vector<gfx::Text2D>& out) const;
 
 private:
     using Prompt = game::TableFlow::Prompt;
@@ -43,13 +41,15 @@ private:
     Rect slotRect(const View& v, const game::TableFlow& flow, int seat, int slot) const;
     std::vector<Target> targets(const game::TableFlow& flow) const;
     uint32_t signature(const game::TableFlow& flow) const;
+    bool stays(const game::TableFlow& flow) const;
+    void itemText(const game::TableFlow& flow);
     void text(C2D_Font f, const char* s, float x, float y, float scale, u32 color, int align);
     void brackets(const Rect& r, u32 color, float t, float z = .55f);
     static Rect menuRect(const game::PlayerMenu& menu, int id);
     void drawMenu(const game::PlayerMenu& menu, const game::TableFlow& flow);
     float line(const char* s, float x, float y, float h, float alpha, int align = 0, float sx = 1.f, float sy = 1.f);
 
-    C2D_Font dot_ = nullptr, steel_ = nullptr;
+    C2D_Font dot_ = nullptr, steel_ = nullptr, receipt_ = nullptr;
     C2D_TextBuf buf_ = nullptr;
     C2D_SpriteSheet bolt_ = nullptr, face_ = nullptr;
     C3D_Tex tex_ = {};
@@ -61,6 +61,8 @@ private:
     Rect gun_;
     Prompt prompt_ = Prompt::None, last_ = Prompt::None;   // last_: still shown while it fades
     float fade_ = 0.f, t_ = 0.f, held_ = 0.f;
+    bool stays_ = false;                                   // the table is left on the screen with nothing to choose
+    uint32_t lamps_ = 0;                                   // as drawn
     int cursor_ = -1, press_ = -1, menuPress_ = -1;
     bool touching_ = false, keys_ = false;                 // keys_: the D-pad was used last
     int x_ = 0, y_ = 0, downX_ = 0, downY_ = 0;

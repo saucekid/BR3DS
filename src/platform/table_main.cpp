@@ -153,15 +153,15 @@ public:
         if (!at::active()) lobby.server = BR3DS_RELAY;
         if (FILE* f = std::fopen(kKept, "rb")) {
             char line[128];
-            for (int i = 0; i < 4 && std::fgets(line, sizeof line, f); i++) {
+            for (int i = 0; i < 4 /* the third is no longer used */ && std::fgets(line, sizeof line, f); i++) {
                 std::string s = line;
                 while (!s.empty() && (unsigned char)s.back() <= ' ') s.pop_back();
                 if (i == 0 && !s.empty() && s[0] >= '0' && s[0] < '0' + (int)game::Lobby::Way::Count) lobby.way = (game::Lobby::Way)(s[0] - '0');
+                if (i == 0 && s == "3") lobby.way = game::Lobby::Way::Online;   // kept by a version that could join by address
                 std::string host;
                 int port;
                 bool web;
                 if (i == 1 && net::relayAddress(s, host, port, web)) lobby.server = s;
-                if (i == 2 && net::splitAddress(s, net::kDirectPort, host, port)) room.lastAddress = s;
                 if (i == 3 && !net::cleanCode(s).empty()) room.lastCode = s;
             }
             std::fclose(f);
@@ -177,6 +177,7 @@ public:
         keep();
         nearby_.reset();
         list_.reset();
+        probe_.reset();
         if (net_) net::internetExit();
         if (secure_) net::randomExit();
         g_club = nullptr;
@@ -188,13 +189,15 @@ public:
         if (nearby_) {
             nearby_->update(now);
             rows_.clear();
-            for (const auto& f : nearby_->tables()) rows_.push_back(row(-1, f.beacon.name, f.beacon.players, f.beacon.limit, f.beacon.playing, f.beacon.version));
+            for (const auto& f : nearby_->tables()) rows_.push_back(row(-1, f.beacon.name, f.beacon.players, f.beacon.limit, f.beacon.playing, f.beacon.version) + "\t" +
+                std::string((const char*)f.net.host_macaddress, sizeof f.net.host_macaddress));
         }
         if (list_) {
             list_->update(now);
             rows_.clear();
-            for (const auto& q : list_->rows()) rows_.push_back(row((int)rows_.size(), q.name, q.players, q.limit, q.playing, q.version));
+            for (const auto& q : list_->rows()) rows_.push_back(row((int)rows_.size(), q.name, q.players, q.limit, q.playing, q.version) + "\t" + q.code);
         }
+        probe(now);
         room.update(now);
 #if BR3DS_DEV
         if (lobby.address != logged_) { logged_ = lobby.address; at::log("address %s", logged_.c_str()); }
@@ -230,12 +233,42 @@ private:
     using Way = game::Lobby::Way;
     static constexpr const char* kKept = "sdmc:/br3ds/online.txt";
     static Club* g_club;
+    // Does the server answer? Asked for as long as its line is on the screen, over one connection: looking its name up
+    // again and again would stop the console each time.
+    void probe(uint32_t now) {
+        using Reach = game::Lobby::Reach;
+        const bool shown = lobby.way == Way::Online && lobby.page == game::Lobby::Page::Home && !lobby.server.empty() && room.quiet() && !list_ && !nearby_;
+        if (!shown || asked_ != lobby.server) { probe_.reset(); probeAt_ = 0; }
+        if (!shown) { lobby.reach = Reach::Trying; probeWait_ = 10000; return; }
+        if (!probe_) {
+            if (asked_ == lobby.server && probeAt_ && now - probeAt_ < probeWait_) return;   // it was no good a moment ago
+            if (asked_ != lobby.server) lobby.reach = Reach::Trying;
+            asked_ = lobby.server;
+            probeAt_ = now | 1;
+            std::string host, why;
+            int port;
+            bool web;
+            if (!online(why)) { lobby.reach = Reach::Offline; return; }
+            if (!net::relayAddress(asked_, host, port, web)) { lobby.reach = Reach::Down; return; }
+            probe_ = std::make_unique<net::RelayList>(host, port, web);
+        }
+        probe_->update(now);
+        if (!probe_->trouble().empty()) {
+            lobby.reachWhy = probe_->failed();
+            at::log("server: %s, %s", probe_->trouble().c_str(), probe_->failed());
+            probe_.reset();
+            probeAt_ = now | 1;
+            probeWait_ = std::min<uint32_t>(20000, probeWait_ * 2);   // (each try may stop the picture)
+            lobby.reach = Reach::Down;
+        } else if (probe_->up()) lobby.reach = Reach::Up;
+        else if (lobby.reach == Reach::Up) lobby.reach = Reach::Trying;   // it broke; the list calls again by itself
+    }
     bool online(std::string& why) { return net_ || (net_ = net::internetInit(&why)); }
     void keep() {
         if (at::active()) return;
         mkdir("sdmc:/br3ds", 0777);
         if (FILE* f = std::fopen(kKept, "wb")) {
-            std::fprintf(f, "%d\n%s\n%s\n%s\n", (int)lobby.way, lobby.server.c_str(), room.lastAddress.c_str(), room.lastCode.c_str());
+            std::fprintf(f, "%d\n%s\n\n%s\n", (int)lobby.way, lobby.server.c_str(), room.lastCode.c_str());
             std::fclose(f);
         }
     }
@@ -243,6 +276,7 @@ private:
         using Link = game::LobbyRoom::LinkPtr;
         game::LobbyRoom::Doors d;
         d.host = [this](Way w, const std::string& server, std::string& why) -> Link {
+            probe_.reset();
             if (!secure_) { why = "THIS CONSOLE CAN'T HOST"; return nullptr; }   // the shells' order would show
             if (w == Way::Wireless) {
                 if (net_) { net::internetExit(); net_ = false; }
@@ -253,25 +287,17 @@ private:
                 return l;
             }
             if (!online(why)) return nullptr;
-            if (w == Way::Direct) {
-                auto l = std::make_unique<net::DirectHost>();
-                if (l->state() == net::Link::State::Failed) { why = l->trouble(); return nullptr; }
-                return l;
-            }
             std::string host;
             int port;
             bool web;
             if (!net::relayAddress(server, host, port, web)) { why = "THE SERVER'S ADDRESS IS WRONG"; return nullptr; }
             return std::make_unique<net::RelayHost>(host, port, web);
         };
-        d.join = [this](Way w, const std::string& target, const std::string& server, std::string& why) -> Link {
+        d.join = [this](Way, const std::string& target, const std::string& server, std::string& why) -> Link {
+            probe_.reset();
             if (!online(why)) return nullptr;
             std::string host;
             int port;
-            if (w == Way::Direct) {
-                if (!net::splitAddress(target, net::kDirectPort, host, port)) { why = "THAT ISN'T AN ADDRESS"; return nullptr; }
-                return std::make_unique<net::DirectGuest>(host, port);
-            }
             const std::string code = net::cleanCode(target);
             if (code.empty()) { why = "A CODE HAS 8 LETTERS AND NUMBERS"; return nullptr; }
             bool web;
@@ -279,6 +305,7 @@ private:
             return std::make_unique<net::RelayGuest>(host, port, code, web);
         };
         d.look = [this](Way w, const std::string& server, std::string& why) {
+            probe_.reset();
             if (w == Way::Online) {
                 std::string host;
                 int port;
@@ -315,8 +342,7 @@ private:
         };
         d.type = [](game::LobbyRoom::Typed what, std::string& text) {
             using T = game::LobbyRoom::Typed;
-            return typeIn(what == T::Code ? "The table's code (from the host)" : what == T::Address ? "The host's address, like 192.168.1.20"
-                                                                                                    : "The server's address, like play.example.org", text, what == T::Code ? 12 : 100);
+            return typeIn(what == T::Code ? "The table's code (from the host)" : "The server's address, like play.example.org", text, what == T::Code ? 12 : 100);
         };
         d.changed = [this] { keep(); };
         return d;
@@ -326,7 +352,9 @@ private:
     u64 busyAt_ = 0;
     game::Rng soft_;                         // only for matches against bots, without the console's generator
     std::unique_ptr<net::Nearby> nearby_;
-    std::unique_ptr<net::RelayList> list_;
+    std::unique_ptr<net::RelayList> list_, probe_;
+    std::string asked_;
+    uint32_t probeAt_ = 0, probeWait_ = 10000;
     std::vector<std::string> rows_;
     std::string logged_, noted_;             // dev builds
 };
@@ -368,7 +396,7 @@ bool match(Club& club, float& volume) {
     if (!flow->init("romfs:/table", seed, session->me().lobby().options.table.skipIntro, &err)) { at::log("table: %s", err.c_str()); room.leave(club.clock.now(), "THE TABLE'S FILES ARE MISSING"); return true; }
     memory("scenes");
     ui::TablePad pad;
-    if (!pad.init()) { room.leave(club.clock.now()); return true; }
+    if (!pad.init()) { room.leave(club.clock.now(), "THERE IS NOT ENOUGH MEMORY FOR THE TABLE"); return true; }
     gfx::setPuffMeshes(flow->puffMesh(0), flow->puffMesh(1), flow->puffMesh(2));
 
     // Once the table has moved on - back to the lobby, or on to the next match, while the results are still up here -
@@ -464,6 +492,7 @@ bool match(Club& club, float& volume) {
                     at::log("view from seat %d", flow->devView(v));
                     posed = true;
                 }
+                else if (std::sscanf(g.c_str(), "blood:%d:%f", &id, &t) == 2) { flow->devBlood((game::Dir)id, t); posed = true; }
                 else if (std::sscanf(g.c_str(), "pose:%d:%f", &id, &t) == 2) { flow->devPose(id, t); posed = true; }
             }
             const auto before = flow->prompt();
@@ -503,7 +532,6 @@ bool match(Club& club, float& volume) {
             gfx::drawTop(flow->stage(), flow->camera());
             texts.clear();
             flow->resultsTexts(texts);
-            pad.itemTexts(*flow, texts);
             if (waitT < 2.7f) texts.push_back(waiting(came, 1.f - (waitT - 1.f) / 1.7f));
             if (menu.open) texts.clear();
             // somebody's connection is down
@@ -528,7 +556,9 @@ bool match(Club& club, float& volume) {
             std::snprintf(dev, sizeof dev, "draws %d tris %d cpu %.1f gpu %.1f est %.1f lin %luK v%d", st.draws, st.tris, st.renderMs, C3D_GetDrawingTime(),
                           gfx::gpuEstimateMs(st), (unsigned long)(linearSpaceFree() / 1024), audio::status().voices);
             static u64 next = 0;
-            if (at::active() && tick >= next) { next = tick + SYSCLOCK_ARM11; at::log("table %s", dev); }
+            if (at::active() && tick >= next) { next = tick + SYSCLOCK_ARM11; at::log("table %s", dev);
+                at::log("table cpu: all %.1f gather %.1f sort %.1f submit %.1f skin %.1f, frame %.1f; gpu light %.1f verts %.1f shadow %.1f", C3D_GetProcessingTime(), st.gatherMs, st.sortMs,
+                        st.submitMs, st.skinMs, real * 1000.f, gfx::gpuPartMs(st, 1), gfx::gpuPartMs(st, 4), gfx::gpuPartMs(st, 6) + gfx::gpuPartMs(st, 7)); }
         }
 #endif
         pad.draw(*flow, menu, me.secondsLeft(now), real, dev);

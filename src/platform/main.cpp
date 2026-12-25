@@ -59,8 +59,13 @@ static void devSetting(const std::string& g) {
     std::string k = kv.substr(0, eq); float v = eq == std::string::npos ? 1.f : std::strtof(kv.c_str() + eq + 1, nullptr);
     gfx::Settings& gs = gfx::settings();
     if (k == "debugLight") gs.debugLight = v != 0;
+    else if (k == "lean") gs.lean = v != 0;
+    else if (k == "leanLight") gs.leanLight = v;
     else if (k == "posterize") gs.posterize = v != 0;
     else if (k == "shadows") gs.shadows = v != 0;
+    else if (k == "shadowLights") gs.shadowLights = (int)v;
+    else if (k == "shadowDark") gs.shadowDark = v;
+    else if (k == "shadowSoft") gs.shadowSoftness = v;
     else if (k == "lighting") gs.lighting = v != 0;
     else if (k == "grading") gs.grading = v != 0;
     else if (k == "exposure") gs.exposure = v;
@@ -600,6 +605,8 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
                 if (g == "lastshell") flow.devLastShell();
                 if (g == "cuffend") flow.devCuffEnd();
                 if (g == "cuffme") flow.devCuffMe();
+                if (g.rfind("shells:", 0) == 0) flow.devShells(g.substr(7));
+                if (g.size() == 6 && g.rfind("hp:", 0) == 0) flow.devHealth(g[3] - '0', g[5] - '0');   // "hp:3,6"
                 if (g == "dealerlast") flow.devDealerLast();
                 if (g.rfind("use:", 0) == 0)
                     for (int k = 1; k < game::kItemCount; k++)
@@ -938,6 +945,7 @@ title:   // the ending's exit comes back here (EndingManager.ExitGame -> menu.ts
                     at::log("heap size %luK used %luK peak-arena %luK", (unsigned long)(__ctru_heap_size / 1024),
                             (unsigned long)(mi.uordblks / 1024), (unsigned long)(mi.arena / 1024));
                 }
+                at::log("perf cpu: all %.1f gather %.1f sort %.1f submit %.1f skin %.1f", C3D_GetProcessingTime(), st.gatherMs, st.sortMs, st.submitMs, st.skinMs);
                 at::log("perf ms: frag %.1f light %.1f tex %.1f blend %.1f verts %.1f draws %.1f shverts %.1f shpix %.1f target %.1f post %.1f",
                         gfx::gpuPartMs(st, 0), gfx::gpuPartMs(st, 1), gfx::gpuPartMs(st, 2), gfx::gpuPartMs(st, 3), gfx::gpuPartMs(st, 4),
                         gfx::gpuPartMs(st, 5), gfx::gpuPartMs(st, 6), gfx::gpuPartMs(st, 7), gfx::gpuPartMs(st, 8), gfx::gpuPartMs(st, 9));
@@ -1074,7 +1082,8 @@ int main(int argc, char** argv) {
         gfx::Settings& gs = gfx::settings();
         gs.antialias = false;   // the PERFORMANCE preset until a file says otherwise
         gs.shadows = true;
-        gs.shadowSoftness = 0.f;
+        gs.shadowSoftness = isNew ? 1.f : 0.f;
+        gs.lean = !isNew;
         if (FILE* f = std::fopen("sdmc:/br3ds/settings.txt", "r")) {
             char key[32];
             float v;
@@ -1093,7 +1102,8 @@ int main(int argc, char** argv) {
     // the title's game and the table take turns in memory
     while (runGame(shared) == Next::Table) {
         shared.table.volume = shared.volume;
-        shared.table.lowMemory = shared.lowMemory;
+        // the multiplayer room is larger than the other: full size, it fits in 124 MB but not in the 96 MB of some starts
+        shared.table.lowMemory = shared.lowMemory || osGetMemRegionSize(MEMREGION_APPLICATION) < 110u * 1024 * 1024;
         audio::exit();
         gfx::unloadTextures();
         const bool on = runTable(shared.table);

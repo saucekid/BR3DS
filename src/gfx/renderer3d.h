@@ -60,15 +60,12 @@ struct Settings {
     bool lighting = true;
     bool antialias = false;     // supersampled top screen (2x width): doubles the fill, off for hardware speed
     bool shadows = true;
-    float shadowBias = 0.004f;  // in units of the light's far distance
-    float shadowFov = 120.f;
-    int shadowLights = 2;       // how many of the strongest shadow-casting lights the map attenuates
-    float shadowSoftness = 1.0f; // penumbra width in shadow-map texels (0 = hard, one pass)
-    float shadowCasterNear = 1.5f; // casters closer than this to the light (its own lamp housing) are skipped
-    float shadowFar = 14.f;
-    int shadowFlip = 0;         // debug: 0 none, 1 flip t, 2 flip s, 3 both, 4 swap
+    int shadowLights = 3;       // how many of the strongest lamps over the table are held back by the shadows
+    float shadowDark = 1.f;     // how much of them, right under an object
+    float shadowSoftness = 1.f; // the blur (0: none, the HARD setting)
+    float shadowCasterNear = 1.5f; // what is closer than this to the lamps (their own housings) throws none
     bool debugLight = false;
-    bool shadowNoCasters = false; // debug    // debug: white albedo, no grading (shows lighting x shadow)
+    // debugLight: white albedo, no grading (shows lighting x shadow)
     bool wireframeBounds = false;
     bool cullBackfaces = true;
     bool flipCull = false;
@@ -90,6 +87,9 @@ struct Settings {
     float shellCapGain = 0.86f;
     float shellCasingShrink = 0.985f;   // the casing drawn this much thinner, so the brass sleeve lies outside it
     float shellSpec = 0.f;        // per vertex: a highlight (x4 in the combiner); 0 as the original (metallic_specular 0)
+    // an Old 3DS: lights that hardly show and specks are left out, characters are posed every other frame
+    bool lean = false;
+    float leanLight = 0.1f;    // the share of an object's light that may go missing
     bool costDump = false;      // dev: write the costliest draws to sdmc:/br3ds/costs.txt once   // dev tests: the 3D slider as if set to this (-1: the real slider)
 };
 

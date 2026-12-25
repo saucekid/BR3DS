@@ -14,6 +14,9 @@ tools/.venv/
 __pycache__/
 local/
 
+# Wrangler (server/cloudflare) keeps the account here
+.wrangler/
+
 # Screenshots comparing against the original stay local
 docs/evidence/
 # Planning prompt, local only

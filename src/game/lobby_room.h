@@ -10,7 +10,7 @@ namespace br::game {
 class LobbyRoom {
 public:
     using LinkPtr = std::unique_ptr<net::Link>;
-    enum class Typed : uint8_t { Code, Address, Server };
+    enum class Typed : uint8_t { Code, Server };
     struct Doors {
         // Each gives a link that may still be opening, or null and why.
         std::function<LinkPtr(Lobby::Way, const std::string& server, std::string& why)> host;
@@ -39,7 +39,7 @@ public:
     void end(uint32_t now);                              // leaves for good: call update until quiet()
     bool quiet() const { return !session_ && !closing_; }
 
-    std::string lastAddress, lastCode;                   // typed last, to offer them again
+    std::string lastCode;                                // typed last, to offer it again
 
 private:
     void take(const Lobby::Request& r, uint32_t now);

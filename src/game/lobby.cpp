@@ -93,6 +93,30 @@ std::vector<int> Lobby::others() const {
     for (int i = 0; i < kPlayers; i++) if (i != me && player[i].here) v.push_back(i);
     return v;
 }
+std::vector<int> Lobby::seated() const {
+    std::vector<int> v;
+    for (int i = 0; i < kPlayers; i++) if (player[i].here) v.push_back(i);
+    return v;
+}
+std::string Lobby::tableKey(const std::string& row) {
+    const size_t a = row.find('\t'), b = a == std::string::npos ? a : row.find('\t', a + 1);
+    return b == std::string::npos ? row : row.substr(b + 1);
+}
+void Lobby::list(const std::vector<std::string>& now) {
+    const int at = first + cursor - Table0;
+    if (page == Page::Nearby && cursor >= Table0 && cursor < Table0 + kTables && at < (int)tables.size()) {
+        const std::string key = tableKey(tables[at]);
+        if (at >= (int)now.size() || tableKey(now[at]) != key) {
+            cursor = Back;                     // gone: not on to whichever took its row
+            for (int i = 0; i < (int)now.size(); i++) if (tableKey(now[i]) == key) {
+                first = i / kTables * kTables;
+                cursor = Table0 + i % kTables;
+                break;
+            }
+        }
+    }
+    tables = now;
+}
 int Lobby::count() const {
     int n = 0;
     for (const Player& p : player) n += p.here;
@@ -102,7 +126,7 @@ int Lobby::count() const {
 int Lobby::home() const {
     switch (place) {
     case Place::Nowhere: return Host;
-    case Place::Hosting: return canStart ? Start : count() < limit ? Add : Leave;
+    case Place::Hosting: return canStart ? Start : count() < limit ? Add : Customize;   // (never Leave: A may be on its way down again)
     case Place::Guest: return Ready;
     default: return Leave;
     }
@@ -113,7 +137,11 @@ void Lobby::settle() {
     if (page == Page::Nearby && place != Place::Nowhere) go(Page::Home, home());
     if (customizing() && place != Place::Hosting) go(Page::Home, home());
     for (const Control& c : controls()) if (c.id == cursor) return;
-    cursor = page == Page::Nearby ? (int)Back : home();
+    if (page == Page::Nearby) { cursor = Back; return; }
+    // What was just pressed is gone. Not on to something that the same button, pressed again, would do harm with.
+    if (place == Place::Hosting && cursor == Start) cursor = Customize;
+    else if (place == Place::Hosting && cursor >= Kick0 && cursor <= Kick2) cursor = count() < limit ? Add : Customize;
+    else cursor = home();
 }
 
 bool Lobby::repeats(int id) {
@@ -156,7 +184,7 @@ Lobby::Act Lobby::press(int id, bool minus, bool wrap) {
     if (id >= Way0 && id < Way0 + (int)Way::Count) { way = (Way)(id - Way0); return Act::None; }
     if (minus && id != RoundsMinus && id != RoundsPlus) { sound = Sound::None; return Act::None; }
     switch (id) {
-    case Host: limit = kPlayers; friendsOnly = true; timers = way == Way::Online || way == Way::Direct; ask(Ask::Host); break;   // (somebody far away may just stop)
+    case Host: limit = kPlayers; friendsOnly = true; timers = ownTimers < 0 ? plainTimers() : ownTimers > 0; ask(Ask::Host); break;
     case Find: first = 0; go(Page::Nearby, Back); ask(Ask::Find); break;
     case Friends: friendsOnly = !friendsOnly; ask(Ask::Settings); break;
     case PageUp: first = std::max(0, first - kTables); break;
@@ -187,9 +215,9 @@ Lobby::Act Lobby::press(int id, bool minus, bool wrap) {
     case HealthRandom: r.health = -1; break;
     case Timers: editTimers = !editTimers; break;
     case SkipIntro: edit.skipIntro = !edit.skipIntro; break;
-    case Revert: edit = TableSettings(); editTimers = false; break;
+    case Revert: edit = TableSettings(); editTimers = plainTimers(); break;
     case Cancel: go(Page::Home, Customize); break;
-    case Save: saved = edit; timers = editTimers; saved.sanitize(); ask(Ask::Settings); go(Page::Home, Customize); break;
+    case Save: saved = edit; timers = editTimers; ownTimers = timers == plainTimers() ? -1 : timers; saved.sanitize(); ask(Ask::Settings); go(Page::Home, Customize); break;
     }
     return Act::None;
 }
@@ -237,11 +265,11 @@ std::vector<std::string> Lobby::changes() const {
         for (int k = 0; k < kLoadsPerRound; k++)
             loads |= a.loads[k].lives != b.loads[k].lives || a.loads[k].blanks != b.loads[k].blanks || a.loads[k].items != b.loads[k].items;
     }
-    if (!timers && !saved.skipIntro && saved.rounds == plain.rounds && !items && !health && !loads) return {};
+    if (timers == plainTimers() && !saved.skipIntro && saved.rounds == plain.rounds && !items && !health && !loads) return {};
     std::vector<std::string> out{"CUSTOMIZED MATCH SETTINGS:", ""};
     if (saved.skipIntro) out.push_back("SKIP INTRO");
     out.push_back("NUMBER OF ROUNDS: " + std::to_string(saved.rounds));
-    if (timers) out.push_back("TURN TIMERS");
+    if (timers != plainTimers()) out.push_back(timers ? "TURN TIMERS" : "NO TURN TIMERS");
     if (items) out.push_back("ITEM DISTRIBUTION");
     if (health) out.push_back("STARTING HEALTH");
     if (loads) out.push_back("SEQUENCE");

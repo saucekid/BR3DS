@@ -42,6 +42,27 @@ static bool noWait(int fd) { const int f = fcntl(fd, F_GETFL, 0); return f >= 0 
 static int waitFor(int fd, short what) { pollfd p{fd, what, 0}; return ::poll(&p, 1, 0) > 0 ? p.revents : 0; }
 #endif
 
+// Is the connection through? 1 yes, 0 not yet, -1 it never will be.
+static int through(int fd) {
+    const int ev = waitFor(fd, POLLOUT);
+    if (!ev) return 0;
+#ifdef __3DS__
+    // SO_ERROR can't be relied on here: a real console gives errors for connections that are fine (the emulator does
+    // not). Looking for data tells: there is none yet, or it is not connected.
+    char c;
+    const int k = (int)::recv(fd, &c, 1, MSG_PEEK);
+    if (k > 0 || (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) return ev & POLLOUT ? 1 : 0;
+    if (k < 0 && (errno == ENOTCONN || errno == EINPROGRESS || errno == EALREADY || errno == EINTR)) return 0;
+    return -1;
+#else
+    int err = 0;
+    socklen_t n = sizeof err;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&err, &n);
+    if ((ev & (POLLERR | POLLHUP | POLLNVAL)) || err) return -1;
+    return ev & POLLOUT ? 1 : 0;
+#endif
+}
+
 #ifdef __3DS__
 static u32* g_soc = nullptr;
 bool internetInit(std::string* why) {
@@ -92,6 +113,7 @@ Tcp& Tcp::operator=(Tcp&& o) noexcept {
     asked_ = o.asked_;
     request_ = std::move(o.request_);
     mask_ = o.mask_;
+    failed_ = o.failed_;
     return *this;
 }
 
@@ -102,6 +124,7 @@ static void soon(int fd) {                       // send small packets at once; 
 
 bool Tcp::connect(const std::string& host, int port, uint32_t now, bool web) {
     close();
+    failed_ = "";
     web_ = web;
     if (web) {
         mask_ ^= now;
@@ -116,17 +139,17 @@ bool Tcp::connect(const std::string& host, int port, uint32_t now, bool web) {
         // Looking a name up stops everything until the answer is there: only once, not again for every reconnection.
         if (found_ != host) {
             const hostent* h = gethostbyname(host.c_str());
-            if (!h || h->h_addrtype != AF_INET || !h->h_addr_list[0]) return false;
+            if (!h || h->h_addrtype != AF_INET || !h->h_addr_list[0]) { failed_ = "NAME NOT FOUND"; return false; }
             std::memcpy(&foundAt_, h->h_addr_list[0], sizeof foundAt_);
             found_ = host;
         }
         std::memcpy(&a.sin_addr, &foundAt_, sizeof a.sin_addr);
     }
     fd_ = (int)::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd_ < 0) { fd_ = -1; return false; }
-    if (!noWait(fd_)) { close(); return false; }
+    if (fd_ < 0) { fd_ = -1; failed_ = "NO SOCKET"; return false; }
+    if (!noWait(fd_)) { close(); failed_ = "NO SOCKET"; return false; }
     soon(fd_);
-    if (::connect(fd_, (const sockaddr*)&a, sizeof a) != 0 && !again()) { close(); return false; }
+    if (::connect(fd_, (const sockaddr*)&a, sizeof a) != 0 && !again()) { close(); failed_ = "NO ROUTE"; return false; }
     state_ = State::Connecting;                  // update() sees when it is through
     since_ = heardAt_ = now;
     return true;
@@ -167,14 +190,11 @@ void Tcp::flush() {
 void Tcp::update(uint32_t now) {
     if (state_ == State::Closed) return;
     if (state_ == State::Connecting && !asked_) {
-        const int ev = waitFor(fd_, POLLOUT);
-        int err = 0;
-        socklen_t n = sizeof err;
-        if (ev) getsockopt(fd_, SOL_SOCKET, SO_ERROR, (char*)&err, &n);
-        if ((ev & (POLLERR | POLLHUP | POLLNVAL)) || err || (!ev && now - since_ > kConnectMs)) { close(); return; }
-        if (!(ev & POLLOUT)) return;
+        const int up = through(fd_);
+        if (up < 0 || (!up && now - since_ > kConnectMs)) { close(); failed_ = up < 0 ? "REFUSED" : "NO ROUTE"; return; }
+        if (!up) return;
         if (web_) {                              // (a new connection takes this much at once)
-            if (::send(fd_, request_.data(), (int)request_.size(), 0) != (int)request_.size()) { close(); return; }
+            if (::send(fd_, request_.data(), (int)request_.size(), 0) != (int)request_.size()) { close(); failed_ = "NOTHING SENT"; return; }
             asked_ = true;
             since_ = now;
         } else state_ = State::Open;
@@ -196,8 +216,8 @@ void Tcp::update(uint32_t now) {
     if (state_ == State::Connecting) {           // the web server's answer; "101" is a yes
         static const char kEnd[] = "\r\n\r\n";
         const auto end = std::search(in_.begin(), in_.end(), kEnd, kEnd + 4);
-        if (end == in_.end()) { if (now - since_ > kWebMs || in_.size() > 8192) close(); return; }
-        if (std::string(in_.begin(), end).compare(0, 12, "HTTP/1.1 101") != 0) { close(); return; }
+        if (end == in_.end()) { if (now - since_ > kWebMs || in_.size() > 8192) { close(); failed_ = "NO REPLY"; } return; }
+        if (std::string(in_.begin(), end).compare(0, 12, "HTTP/1.1 101") != 0) { close(); failed_ = "WRONG REPLY"; return; }
         in_.erase(in_.begin(), end + 4);
         asked_ = false;
         state_ = State::Open;

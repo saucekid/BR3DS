@@ -557,13 +557,24 @@ Vec3 TableFlow::slotWorld(int seat, int slot) const {
     return seat_[seat].world.xform(data_.v("item4.pos_grid_offset_array_local", slot));   // an empty place
 }
 
+uint32_t TableFlow::lamps() const {
+    uint32_t h = 2166136261u;
+    for (const Seat& p : seat_) {
+        if (!p.here) continue;
+        auto see = [&](int n) { h = (h ^ (n >= 0 && p.sc.node(n).visibleInTree)) * 16777619u; };
+        for (int i = 0; i < 6; i++) { see(p.nCharge[0][i]); see(p.nCharge[1][i]); }
+        for (int n : {p.nUi, p.nLed, p.nDivider[0], p.nDivider[1], p.nWinner}) see(n);
+    }
+    return h;
+}
+
 void TableFlow::updateParts(float dt) {
-    // the smoke grows from nothing within the first 4% of its life, the blood is at once almost its full size
+    // the smoke grows from nothing within the first 4% of its life
     for (size_t i = 0; i < parts_.size();) {
         Particle& p = parts_[i];
         p.age += dt;
         if (p.age >= p.life) { p = parts_.back(); parts_.pop_back(); continue; }
-        p.v = p.v + p.g * dt;
+        p.v = p.v * std::exp(-p.drag * dt) + p.g * dt;
         p.p = p.p + p.v * dt;
         p.roll += p.spin * dt;
         i++;
@@ -571,15 +582,16 @@ void TableFlow::updateParts(float dt) {
     puffs_.clear();
     for (const Particle& p : parts_) {
         const float x = p.age / p.life;
-        const float grow = p.kind == 0 ? clampf((x - .00367f) / (.0379f - .00367f), 0.f, 1.f) : lerpf(.747f, 1.032f, clampf(x / .062f, 0.f, 1.f));
+        // the blood bursts open and thins out towards its end
+        const float grow = p.kind == 0 ? clampf((x - .00367f) / (.0379f - .00367f), 0.f, 1.f) : p.drag > 0.f ? 1.f - .75f * std::exp(-p.age * 14.f) : 1.f;
         gfx::Puff q;
         q.p = p.p;
         q.size = p.size * grow;
-        q.alpha = p.kind == 0 ? .0157f : p.kind == 1 ? .22f : 1.f;
-        q.col = {1, 1, 1};
+        q.alpha = p.kind == 0 ? .0157f : p.alpha * clampf((1.f - x) / .55f, 0.f, 1.f);
+        q.col = p.kind == 0 ? Vec3{1, 1, 1} : Vec3{1.f, .3f, .26f};   // redder than the walls behind it
         q.kind = p.kind;
         q.roll = deg2rad(p.roll);
-        if (q.size > .01f) puffs_.push_back(q);
+        if (q.size > .01f && q.alpha > .01f) puffs_.push_back(q);
     }
 }
 
@@ -829,6 +841,13 @@ void TableFlow::devPose(int id, float t) {
     p.sc.updateTransforms();
     if (id == 3) { jamLoop_ = -1.f; jamReset(); }
     collect();
+}
+
+// A hit on the player there, t seconds on.
+void TableFlow::devBlood(Dir d, float t) {
+    parts_.clear();
+    blood(seatAt(me_, d), dirTo(seatAt(me_, d), me_));
+    for (float s = 0.f; s < t; s += .02f) updateParts(.02f);
 }
 
 // The same for the camera: at one of the original's sockets, with nothing in the hands. Returns this seat's place.

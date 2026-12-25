@@ -53,7 +53,7 @@ enum class Prompt : uint8_t {
     Briefcase,     // the ending: A opens the left latch, the right latch, then the lid
     DoubleOrNothing,  // the double nothing machine: YES (cursor 0) or NO (1)
     PillChoice,       // the bathroom pills: CONSUME PILLS? YES (0) or NO (1)
-    Crt               // the bathroom CRT: its keys < > WINDOW EXIT (pick 0..3)
+    Crt               // the bathroom CRT: its keys < > WINDOW EXIT (pick 0..3), or a window by its icon (pick 4..7)
 };
 
 class CameraRig {
@@ -121,6 +121,12 @@ public:
     }
     // dev: the dealer on his last charge and a live shell up next (a shot at him ends the round)
     void devDealerLast() { rules_.devSetHealth(Side::Dealer, 1); rules_.devSetShells({Shell::Live, Shell::Blank}); refreshHealth(); }
+    void devShells(const std::string& s) {   // "LBB": exactly these, the chamber first
+        std::vector<Shell> v;
+        for (char c : s) v.push_back(c == 'L' ? Shell::Live : Shell::Blank);
+        if (!v.empty()) rules_.devSetShells(v);
+    }
+    void devHealth(int you, int dealer) { rules_.devSetHealth(Side::Player, you); rules_.devSetHealth(Side::Dealer, dealer); refreshHealth(); }
     void devCuffMe() { rules_.devCuff(game::Side::Player); if (nCuffBar_ >= 0) table_->setVisible(nCuffBar_, true); play(pCuffBar_, "RESET"); }
     void devCuffEnd() { rules_.devCuff(Side::Dealer); rules_.devSetShells({Shell::Blank}); play(pDealerHands_, "dealer get handcuffed"); }   // dev: the dealer cuffed on the last shell
     // A run started from the title: MenuManager.Start clears the save before main.tscn loads, so the waiver, the
@@ -261,8 +267,7 @@ public:
     int donMachineNode() const { return nDonMachine_; }
     // the bathroom CRT (CRT, IntroManager.Interaction_CRT): an old terminal in the wall with the lifetime stats
     // (the door prompt's third choice, beside the pills); keys 0 left, 1 right, 2 window, 3 exit
-    int crtKeyNode(int k) const { return nCrtKey_[k]; }
-    int crtNode() const { return nCrt_; }
+    int crtWindow() const { return crtWindow_; }          // 0 top, 1 global, 2 friends, 3 the player's stats
     float crtFlash(int k) const { return crtFlash_[k]; }
     struct LabelText { int node; std::string text; };
     const std::vector<LabelText>& crtLabels() const { return crtLabels_; }   // runtime texts on the screen's labels                                         // dev: straight to the briefcase machine
@@ -278,8 +283,8 @@ private:
     void setCrt(bool hole);
     void takeCrt();
     void crtBootup();
-    void crtPress(int k);
-    void crtCycleWindow();
+    void crtPress(int k, int window = -1);
+    void crtShowWindow(int w);
     void crtExit();
     void crtUpdate(float dt);
     void crtSetPart(int i, const std::string& s);
@@ -582,7 +587,9 @@ private:
     void grabSpook();
     void grabSound();
     bool itemsHidden_ = true;            // the item grids' compartments are closed (RESET)
-    bool readSwapIntro_ = false, readDistIntro_ = false;   // first-time item introductions (per session)
+    int insertsSaid_ = 0;                // "I INSERT THE SHELLS ...": the first two loads of a run
+    bool shellsFast() const { return rules_.batch() != 0 || rules_.endless(); }   // RoundManager.shellLoadingSpedUp
+    bool readSwapIntro_ = false, readDistIntro_ = false, readDistIntro2_ = false;   // first-time item introductions (per session)
     bool clearItems_ = false;            // a new batch begins with last batch's items still on the table
     bool freezeItems_ = false;           // keep showing last batch's items until "clear items" removes them
     Inventory frozenInv_[2];

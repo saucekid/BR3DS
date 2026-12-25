@@ -35,17 +35,23 @@
 
 The bottom screen is a top-down view of your side of the table. Options → Graphics has anti-aliasing, shadows, 3D depth and an experimental **Split Table** view (the dealer's half on top, yours below).
 
+## Multiplayer
+
+MULTIPLAYER on the title: 2 to 4 players with bots, local wireless or online. Online works from the start; you can also [run your own server](server/README.md). So far it has only been tried on emulated consoles.
+
 ## Build
 
-Needs devkitPro (3DS), makerom, bannertool, Python 3, ffmpeg, Godot 4.1 (for the headless scene dump), and your copy's Godot project in `Game Files/`.
+Built from game version **v2.2.0**, multiplayer included. Needs devkitPro (3DS), makerom, bannertool, Python 3, ffmpeg, Godot 4.1 and 4.5 (for the headless scene dumps), and from your own copy:
+
+- `Game Files/`: the Godot project of v1.2.0, the base
+- `local/update/raw/` and `local/update/project/`: v2.2.0, unpacked, and the same converted to a Godot project
 
 ```
 python -m venv tools/.venv && tools/.venv/Scripts/pip install -r tools/requirements.txt
 make assets && make cia
 ```
 
-Optional: with the v2.2.0 update's files in `local/update/` and Godot 4.5, run `make dump-update pack` between `make assets` and `make cia` for its heaven scene, credits and statue. Without it, those come from v1.2.0.
-MULTIPLAYER on the title (2 to 4 players: bots, local wireless, or [online](server/README.md); only tried on emulated consoles so far) needs `make dump-table pack-table` after that.
+Without the v2.2.0 files, `make assets` packs v1.2.0 alone: no multiplayer, and the older heaven and credits.
 
 `make dev=0 cia` builds a release without the developer tools.
 

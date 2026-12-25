@@ -856,7 +856,7 @@ void TableFlow::shotOutcome(int s) {   // MP_ShotgunInteraction.ShootingOutcome,
 static const Vec3 kSmoke[4] = {{12.091f, 4.061f, -.287f}, {4.802f, 4.605f, 8.245f}, {1.22f, 4.682f, -.7f}, {5.588f, 5.625f, -10.395f}};
 
 // One burst of a GPUParticles3D at `at` (the emitter's own transform included).
-void TableFlow::burst(int s, const char* path, const Mat34& at, int kind, int kinds) {
+void TableFlow::burst(int s, const char* path, const Mat34& at) {
     const int n = need(seat_[s].sc, path);
     if (n < 0) return;
     const Node& e = seat_[s].sc.node(n);
@@ -869,34 +869,59 @@ void TableFlow::burst(int s, const char* path, const Mat34& at, int kind, int ki
         const Vec3 local{std::sin(a1), std::sin(a2) * std::cos(a1), std::cos(a1) * std::cos(a2)};
         const Vec3 side = std::fabs(d.y) > .99f ? Vec3{1, 0, 0} : normalize(cross(Vec3{0, 1, 0}, d));
         d = side * local.x + cross(d, side) * local.y + d * local.z;
-        Vec3 from{};
-        if (kind) {   // the blood's comes from a small ball
-            const float z = rnd(-1.f, 1.f), a = rnd(0.f, 2 * kPi), q = std::sqrt(1 - z * z), r = .15f * std::cbrt(rnd(0.f, 1.f));
-            from = {q * std::cos(a) * r, q * std::sin(a) * r, z * r};
-        }
         Particle p{};
-        p.p = m.xform(from);
+        p.p = m.xform({});
         p.v = m.basis(d * rnd(e.pVmin, e.pVmax));
         p.g = e.pGrav;
         p.size = rnd(e.pSmin, e.pSmax);
         p.life = e.pLife;
-        p.kind = kind;
-        if (kind) { p.roll = rnd(-588.2f, 1.f); p.spin = rnd(-493.81f, 0.f); }
-        for (int k = 0; k < kinds; k++) { p.kind = kind + k; parts_.push_back(p); }
+        parts_.push_back(p);
     }
 }
 void TableFlow::smoke(int s, Dir d) {
     float R[3][3];
     eulerYXZToBasis({0, 0, 0}, R);
-    burst(s, "smoke particle parent/particle_smoke muzzle_parent/particle_smoke muzzle", seat_[s].world * composeTRS(kSmoke[(int)d], R, {1, 1, 1}), 0, 1);
+    burst(s, "smoke particle parent/particle_smoke muzzle_parent/particle_smoke muzzle", seat_[s].world * composeTRS(kSmoke[(int)d], R, {1, 1, 1}));
 }
+void TableFlow::addBlood(const Vec3& at, const Vec3& v, float size, float life, float drag, float alpha, float fall, int kind) {
+    if (parts_.size() >= kMostParts) return;
+    Particle p{};
+    p.p = at;
+    p.v = v;
+    p.g = {0.f, -fall, 0.f};
+    p.size = size;
+    p.life = life;
+    p.drag = drag;
+    p.alpha = alpha;
+    p.kind = kind;
+    p.roll = rnd(0.f, 360.f);
+    p.spin = rnd(-90.f, 90.f);
+    parts_.push_back(p);
+}
+// The original throws 16 pairs of large quads out behind whoever is hit, at up to 56 units a second: on this screen they
+// were gone within a few frames, most of them hidden by the player. Here the hit bursts open on the near side, a spray
+// follows the shot past the player, and drops fall out of it.
 void TableFlow::blood(int target, Dir from) {
-    float R[3][3];
-    eulerYXZToBasis({0, deg2rad(from == Dir::Left ? 47.f : from == Dir::Right ? -55.f : 0.f), 0}, R);
-    const int n = need(seat_[target].sc, "smoke particle parent/particle_blood splatter_parent");
-    if (n < 0) return;
-    burst(target, "smoke particle parent/particle_blood splatter_parent/particle_blood splatter",
-          seat_[target].world * composeTRS({14.906f, 5.029f, .302f}, R, seat_[target].sc.node(n).scl), 1, 2);
+    const Mat34& w = seat_[target].world;
+    const Vec3 centre = w.xform({11.8f, 6.2f, 0.f});
+    const int shooter = seatAt(target, from);
+    // away from whoever shot; by oneself: away from the table
+    Vec3 away = shooter == target ? w.basis({1.f, 0.f, 0.f}) : centre - seat_[shooter].world.xform({11.8f, 6.2f, 0.f});
+    away.y = 0.f;
+    away = normalize(away);
+    auto any = [this] {
+        const float z = rnd(-1.f, 1.f), a = rnd(0.f, 2 * kPi), q = std::sqrt(1 - z * z);
+        return Vec3{q * std::cos(a), z, q * std::sin(a)};
+    };
+    if (target != me_) {   // one's own would hang right before the eyes
+        for (int i = 0; i < 4; i++) addBlood(centre + any() * .35f, any() * 3.f + away * 2.f, rnd(2.8f, 4.6f), rnd(.4f, .65f), 7.f, .85f, 3.f, 1);
+        for (int i = 0; i < 9; i++) addBlood(centre + any() * .3f, (away + any() * .7f) * rnd(7.f, 20.f), rnd(2.4f, 5.f), rnd(.7f, 1.1f), 5.f, 1.f, 9.6f, 2);
+    }
+    for (int i = 0; i < 18; i++) {
+        Vec3 v = (away * (target == me_ ? -.6f : .5f) + any()) * rnd(3.f, 9.f);
+        v.y = std::fabs(v.y) + 1.f;
+        addBlood(centre + any() * .3f, v, rnd(.35f, .9f), rnd(.9f, 1.5f), 0.f, 1.f, 19.6f, 1);
+    }
 }
 
 void TableFlow::barrelRemove(int s) {

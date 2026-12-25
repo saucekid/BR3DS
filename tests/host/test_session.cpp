@@ -186,8 +186,9 @@ static void overWire(Room& r, Console& host, const std::function<std::unique_ptr
     host.s->options(shortMatch());
     Console& anna = r.add(TableSession::join(rnd, "ANNA", in()));
     Console& ben = r.add(TableSession::join(rnd, "BEN", in()));
-    CHECK(r.until([&] { return r.here() == 3 && host.s->canStart(); }, 60000));
-    if (g_fail) { std::printf("  %s\n", anna.s->over() ? anna.s->over() : "nobody came"); return; }
+    const bool came = r.until([&] { return r.here() == 3 && host.s->canStart(); }, 60000);
+    CHECK(came);
+    if (!came) { std::printf("  %s\n", anna.s->over() ? anna.s->over() : "nobody came"); return; }
     host.s->me().start();
     CHECK(r.until([&] { return ben.s->me().view().no > 15; }, 200000));
     // the line breaks: it calls again
@@ -238,37 +239,46 @@ TEST(session_relay_address) {
     for (const char* bad : {"", "http://", "http://a/b", ".workers.dev:x"}) CHECK(!relayAddress(bad, h, p, web));
 }
 
-// BR_RELAY=port, or BR_RELAY=http:port to speak to it as to a web host's
+// BR_RELAY=port, http:port to speak to it as to a web host's, or a server's address (a real one, over the internet)
 TEST(session_relay) {
     const char* env = std::getenv("BR_RELAY");
-    const bool web = env && !std::strncmp(env, "http:", 5);
-    if (web) env += 5;
     if (!env) { std::printf("  (skipped: no BR_RELAY)\n"); return; }
-    const int port = std::atoi(env);
+    std::string at = "127.0.0.1";
+    int port = 0;
+    bool web = !std::strncmp(env, "http:", 5);
+    if (std::strchr(env, '.')) { if (!relayAddress(env, at, port, web)) { CHECK(false); return; } }
+    else port = std::atoi(env + (web ? 5 : 0));
     CHECK(internetInit());
     Room r;
     r.real = true;
-    Console& host = r.add(TableSession::host(rnd, "HOST", 0, std::make_unique<RelayHost>("127.0.0.1", port, web), r.now));
+    Console& host = r.add(TableSession::host(rnd, "HOST", 0, std::make_unique<RelayHost>(at, port, web), r.now));
     CHECK(r.until([&] { return host.s->link()->state() == Link::State::Open; }, 60000));
     const std::string code = cleanCode(host.s->link()->address());
     CHECK(code.size() == 8);
     if (code.empty()) return;
     // on the list only while its host wants that
-    RelayList list("127.0.0.1", port, web);
-    const auto seen = [&] { list.update(r.now); return list.rows().size(); };
+    RelayList list(at, port, web);
+    // (a real server may list others' tables too)
+    RelayList::Row mine;
+    const auto seen = [&] {
+        list.update(r.now);
+        int n = 0;
+        for (const auto& q : list.rows()) if (q.code == code) { mine = q; n++; }
+        return n;
+    };
     CHECK(r.until([&] { seen(); return list.answered(); }, 60000) && !seen());
     host.s->listed(true);
     CHECK(r.until([&] { return seen() == 1; }, 60000));
-    if (!list.rows().empty()) {
-        const auto& q = list.rows()[0];
+    {
+        const auto& q = mine;
         CHECK(q.code == code && q.name == "HOST" && q.players == 1 && q.limit == 4 && !q.playing && q.version == kVersion);
     }
     host.s->listed(false);
     CHECK(r.until([&] { return !seen(); }, 60000) && list.trouble().empty());
-    overWire(r, host, [&] { return std::make_unique<RelayGuest>("127.0.0.1", port, code, web); });
+    overWire(r, host, [&] { return std::make_unique<RelayGuest>(at, port, code, web); });
     Room e;
     e.real = true;
-    Console& lost = e.add(TableSession::join(rnd, "CLEO", std::make_unique<RelayGuest>("127.0.0.1", port, "AAAAAAAA", web)));
+    Console& lost = e.add(TableSession::join(rnd, "CLEO", std::make_unique<RelayGuest>(at, port, "AAAAAAAA", web)));
     CHECK(e.until([&] { return lost.s->over() != nullptr; }, 60000));
     CHECK(std::string(lost.s->over()) == "NO TABLE HAS THAT CODE");
 }

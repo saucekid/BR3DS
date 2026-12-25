@@ -131,6 +131,7 @@ void LobbyScreen::input(Lobby& l, u32 down, u32 held, float dt) {
         // the rest answer when the stylus is lifted off them
         const int id = touch_;
         touch_ = -1;
+        if (id >= Lobby::Table0 && id < Lobby::Table0 + Lobby::kTables && l.cursor != id) return;   // the list moved under the stylus
         if (!Lobby::repeats(id)) act(l, id, false, false);
         return;
     }
@@ -380,9 +381,11 @@ void LobbyScreen::top(float sx, float sy) {
     if (a > 0.f && (l.page == Lobby::Page::Home || l.page == Lobby::Page::Nearby)) {
         // the original's list, half again as large
         text("HIGH ROLLERS:", 24, 18, 21, a, 0, sx, sy);
+        const std::vector<int> seated = l.seated();   // (one may sit past the limit, when somebody before them left)
         const int places = l.place == Lobby::Place::Nowhere ? 4 : std::max(l.limit, l.count());
         for (int i = 0; i < places; i++) {
-            const Lobby::Player& p = l.player[i];
+            static const Lobby::Player nobody;
+            const Lobby::Player& p = i < (int)seated.size() ? l.player[seated[i]] : nobody;
             box(24, 42.f + 23.f * i, 172, 24, a, sx, sy);
             if (p.here) text(cut(p.name, 20).c_str(), 31, 46.f + 23.f * i, 18, p.connected ? a : a * .4f, 0, sx, sy);
             box(24.f + 23.f * i, 144, 15, 15, a, sx, sy);
@@ -398,7 +401,7 @@ void LobbyScreen::top(float sx, float sy) {
     } else if (a > 0.f) {
         const TableSettings::Round& r = l.edit.round[l.round];
         // the original's whole page, to read: the round being edited, whichever part of it is open below
-        std::snprintf(s, sizeof s, "ROUND %d OF %d", l.round + 1, l.edit.rounds);
+        std::snprintf(s, sizeof s, l.round < l.edit.rounds ? "ROUND %d OF %d" : "ROUND %d (NOT PLAYED)", l.round + 1, l.edit.rounds);
         text(s, 16, 10, 22, a, 0, sx, sy);
         text(r.health < 1 ? "STARTING HEALTH: ?" : ("STARTING HEALTH: " + count(r.health)).c_str(), 16, 33, 17, a, 0, sx, sy);
         text("ITEM DISTRIBUTION", 16, 56, 17, a, 0, sx, sy);
@@ -463,18 +466,18 @@ void LobbyScreen::bottom(const Lobby& l) {
         } else switch (c.id) {
         case Lobby::Host: line("HOST TABLE", 21); break;
         case Lobby::Leave: line(l.place == Lobby::Place::Opening ? "CANCEL" : "LEAVE TABLE", 21); break;
-        case Lobby::Join: line(l.way == Lobby::Way::Online ? "JOIN WITH CODE" : l.way == Lobby::Way::Direct ? "JOIN BY ADDRESS" : "JOIN TABLE", 21); break;
+        case Lobby::Join: line(l.way == Lobby::Way::Online ? "JOIN WITH CODE" : "JOIN TABLE", 21); break;
         case Lobby::Ready: line(l.player[l.me].ready ? "CANCEL READY" : "READY", 21); break;
         case Lobby::Back: text("BACK", c.x + c.w, c.y + 1, 18, k, 2); break;
-        case Lobby::Way0: case Lobby::Way0 + 1: case Lobby::Way0 + 2: case Lobby::Way0 + 3: {
-            static const char* const kWay[] = {"BOTS ONLY", "LOCAL WIRELESS", "ONLINE", "ONLINE, BY ADDRESS"};
+        case Lobby::Way0: case Lobby::Way0 + 1: case Lobby::Way0 + 2: {
+            static const char* const kWay[] = {"BOTS ONLY", "LOCAL WIRELESS", "ONLINE"};
             const int way = c.id - Lobby::Way0;
             box(c.x, c.y + 2, 18, 18, k);
             if ((int)l.way == way) tick({c.id, c.x + .5f, c.y + 3.5f, 17, 17}, k);
             text(kWay[way], c.x + 26, c.y + 1, 19, k);
             break;
         }
-        case Lobby::Server: icon(Globe, c.x + 1, c.y + 3, 16, k); text(l.server.empty() ? "SERVER: NOT SET" : ("SERVER: " + cut(l.server, 32)).c_str(), c.x + 26, c.y + 1, 19, k); break;
+        case Lobby::Server: icon(Globe, c.x + 1, c.y + 3, 16, k); text(l.server.empty() ? "SERVER: NOT SET" : l.reach == Lobby::Reach::Up ? "SERVER CONNECTED" : l.reach == Lobby::Reach::Offline ? "NO INTERNET CONNECTION" : l.reach == Lobby::Reach::Down ? (l.reachWhy.empty() ? std::string("SERVER NOT ANSWERING") : "SERVER NOT ANSWERING (" + l.reachWhy + ")").c_str() : "CONNECTING TO THE SERVER ...", c.x + 26, c.y + 1, 19, k); break;
         case Lobby::Find: icon(Globe, c.x + 1, c.y + 4, 16, k); text("SEARCH FOR LOBBIES", c.x + 21, c.y + 3, 18, k); break;
         case Lobby::Friends:
             box(c.x, c.y + 2, 18, 18, k);
@@ -530,7 +533,7 @@ void LobbyScreen::bottom(const Lobby& l) {
             break;
         }
         if (c.id >= Lobby::Table0 && c.id < Lobby::Table0 + Lobby::kTables) { box(c.x, c.y, c.w, c.h, k); const std::string& row = l.tables[l.first + c.id - Lobby::Table0]; const size_t gap = row.find('\t');   // left and right of it
-            text(row.substr(0, gap).c_str(), c.x + 8, c.y + 3, 19, k); if (gap != std::string::npos) text(row.c_str() + gap + 1, c.x + c.w - 8, c.y + 3, 19, k, 2); }
+            text(row.substr(0, gap).c_str(), c.x + 8, c.y + 3, 19, k); if (gap != std::string::npos) text(row.substr(gap + 1, row.find('\t', gap + 1) - gap - 1).c_str(), c.x + c.w - 8, c.y + 3, 19, k, 2); }
         if (on) {
             const float o = 1.5f + .8f * std::sin(age_ * 6.f), q = std::min(6.f, c.h * .35f);
             const float x0 = c.x - 2 - o, y0 = c.y - 1 - o, x1 = c.x + c.w + 2 + o, y1 = c.y + c.h + 1 + o;

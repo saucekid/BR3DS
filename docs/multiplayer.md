@@ -129,7 +129,7 @@ Home routers normally block incoming connections, so the others usually can't re
 | Server | tiny; knows nothing of the game | none |
 | Works when the provider shares addresses between homes | yes | often not |
 
-Both are built and use the same messages: ONLINE is the relay, ONLINE, BY ADDRESS is direct. Direct play uses TCP port 29320.
+The game offers only the relay, as ONLINE. Direct connections were built first and use the same messages; they are out of the lobby, and only the PC tests still use them.
 
 What hosting on a console means, compared with a server running the match:
 
@@ -143,13 +143,13 @@ Details:
 - **Connection:** plain TCP through libctru's `soc` service, carrying the same packets as local play.
 - **Public tables:** the original's lobby search. A host that unticks FRIENDS ONLY tells the relay its name, players and limit; SEARCH FOR LOBBIES lists those tables, asking again every 4 seconds, the ones with a free seat first. The list holds at most 30.
 - **Web hosts:** free ones pass on only web traffic, and most insist on encryption, which the game can't do. Cloudflare's `workers.dev` takes a plain WebSocket, so the relay speaks that too, one packet per message. `relayAddress` tells from the address which to use.
-- **Relay:** it makes room codes, pairs consoles and forwards bytes. It stores nothing after a room closes. It exists twice, [`server/relay.py`](../server/README.md) without dependencies and with a Dockerfile, and `server/cloudflare/` for Cloudflare Workers; the same tests cover both. Its address is typed in the lobby, so anyone can run their own. No server is run for the game: somebody has to host one.
+- **Relay:** it makes room codes, pairs consoles and forwards bytes. It stores nothing after a room closes. It exists twice, [`server/relay.py`](../server/README.md) without dependencies and with a Dockerfile, and `server/cloudflare/` for Cloudflare Workers; the same tests cover both. The game comes with the address of one (`relay` in the Makefile); SERVER in the lobby takes another, so anyone can run their own.
 - **Names:** a server's name is looked up once per table. The lookup stops the console until it is answered, so a reconnection must not repeat it.
-- **Typed before:** the server, the last code and the last address are remembered and offered again.
+- **Typed before:** the server and the last code are remembered and offered again.
 - **Accounts:** none. A player sends only a nickname.
 - **Rejoining:** the host gives each player a random token for the match, which returns their seat within about a minute. Until then their turns are passed. If the *host* loses the connection, the others wait the same time before the match ends.
 - **Safety, relay:** message size and rate limits, a cap on rooms, and random room codes too long to guess.
-- **Safety, host:** its console reads messages from strangers' machines, so every message is checked before use, and the reader gets random-garbage tests. A direct host also shows its home address to whoever joins; the relay hides it.
+- **Safety, host:** its console reads messages from strangers' machines, so every message is checked before use, and the reader gets random-garbage tests. The relay keeps the players' home addresses from each other.
 - **Encryption:** the 3DS's own `ssl` service is dated, and a modern library costs memory and work. No passwords or personal data are sent, so the first version could go without, and say so in the options. Whoever runs the relay could then read the match. The lobby says NOT ENCRYPTED.
 
 ## On the 3DS
@@ -159,7 +159,7 @@ Details:
 - **Frame time:** three opponents, up to 32 items and the shotgun. Simplify the opponents and reuse the item batching.
 - **Top screen:** your seat's view, turning to whoever acts. **Bottom screen:** your items and the shotgun; when choosing a target, a small map of the seats to tap.
 - **Names:** the console's nickname by default, shown above each player. Limit to the letters our fonts have.
-- **Menus:** main menu → MULTIPLAYER → tick whom to PLAY WITH (bots only, local wireless, online, online by address) → HOST TABLE, JOIN or SEARCH FOR LOBBIES, then the lobby with players, ready marks and the host's settings.
+- **Menus:** main menu → MULTIPLAYER → tick whom to PLAY WITH (bots only, local wireless, online) → HOST TABLE, JOIN or SEARCH FOR LOBBIES, then the lobby with players, ready marks and the host's settings.
 
 ## Phases
 
@@ -197,6 +197,6 @@ Phases 3 and 4 are the largest. Phase 1 and most of 2 need no console. The bots 
 
 1. **Players:** 2 to 4, bots included.
 2. **Room:** the original multiplayer room. It fits an Old 3DS's memory with textures at half size.
-3. **Relay:** nobody runs one for the game. Whoever wants to play online puts one on a free host or a computer of their own.
+3. **Relay:** the game's own, on Cloudflare's free plan, is set from the start. Others can run one and type its address.
 4. **Encryption:** none, and the lobby says so.
 5. **Turn timers:** on when an online table is opened, off otherwise. The host can change it in the match settings.

@@ -211,6 +211,21 @@ TEST(beer_on_last_shell_ends_round) {
     CHECK(r.phase() == Phase::RoundOver);
 }
 
+TEST(beer_on_last_shell_keeps_the_saw) {
+    Rules r = bare({L}, 4, 4);
+    r.devGiveItem(Side::Player, Item::Handsaw);
+    r.devGiveItem(Side::Player, Item::Beer);
+    r.useItem(0);
+    CHECK(r.useItem(1) && r.phase() == Phase::RoundOver);
+    r.startRound();                            // nothing was fired: still sawn in the next load
+    CHECK(r.sawed() && !hasEvent(r.events(), Ev::BarrelRegrown, Side::Player));
+    r.devSetHealth(Side::Dealer, 4);
+    r.devSetShells({L, B});
+    r.shoot(Target::Opponent);
+    CHECK_EQ(r.health(Side::Dealer), 2);
+    CHECK(!r.sawed());
+}
+
 TEST(magnifier_reveals_chamber) {
     Rules r = bare({L, B});
     r.devGiveItem(Side::Player, Item::Magnifier);
@@ -327,6 +342,23 @@ TEST(adrenaline_steal) {
     CHECK(r.shells()[0] == B);                 // stolen inverter applied
     CHECK_EQ(r.inventory(Side::Dealer).countOf(Item::Inverter), 0);
     CHECK(r.phase() == Phase::PlayerTurn);
+}
+
+// Cigarettes stolen from the dealer no longer hold back its medicine.
+TEST(stolen_cigarettes_are_forgotten) {
+    Rules r;
+    uint32_t seed = 1;
+    do r.newGame(Mode::DoubleOrNothing, seed++); while (r.maxHealth() < 3);
+    r.devSetShells({L, B, B});
+    r.devSetPhase(Phase::PlayerTurn);
+    r.devGiveItem(Side::Dealer, Item::Cigarettes);
+    r.devGiveItem(Side::Dealer, Item::Medicine);
+    r.devGiveItem(Side::Player, Item::Adrenaline);
+    CHECK(r.useItem(0) && r.stealItem(0));
+    r.devSetHealth(Side::Dealer, r.maxHealth() - 1);
+    r.devSetPhase(Phase::DealerTurn);
+    const DealerAction a = r.dealerStep();
+    CHECK(a.kind == DealerAction::UseItem && a.item == Item::Medicine);
 }
 
 TEST(adrenaline_timeout) {
